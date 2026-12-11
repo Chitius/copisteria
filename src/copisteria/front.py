@@ -729,8 +729,6 @@ def _ink_staves_from(page, gray, syms: list[Sym]) -> list[Staff] | None:
     found = [st for st in m.staves if box_sp is None or 0.6 * box_sp <= st.spacing <= 1.6 * box_sp]
     if not found:
         return None
-    if hs and len(found) < 0.8 * len(_rows([s for s in syms if s.fam == "measure" and s.p >= MEASURE_MIN_P])):
-        return None                               # the lines were found on too few staves: the box path
     staves = [Staff(bars=[], sp=max(1.0, st.spacing), y0=st.top, y1=st.bottom, x0=float(st.x0), x1=float(st.x1))
               for st in found]
     claimed = set()
@@ -743,10 +741,17 @@ def _ink_staves_from(page, gray, syms: list[Sym]) -> list[Staff] | None:
         if ov[k] >= 0.5 * min(h, staves[k].y1 - staves[k].y0):
             staves[k].bars.append(s.i)
             claimed.add(s.i)
+    if hs and sum(1 for st in staves if st.bars) < 0.8 * len(_rows([s for s in syms if s.fam == "measure" and s.p >= MEASURE_MIN_P])):
+        return None                               # too few staves matched detected bars: the box path
     rest = [s for s in syms if s.fam == "measure" and s.p >= 0.5 and s.i not in claimed and
             s.box[2] - s.box[0] >= MEASURE_MIN_W * (s.box[3] - s.box[1]) / 4]
     for st in _rows(rest):
-        if not any(abs(st.mid - o.mid) < 6 * o.sp for o in staves):
+        over = [o for o in staves if st.y0 < o.y1 + o.sp and o.y0 < st.y1 + st.sp]
+        if not over:
+            staves.append(st)
+        elif all(not o.bars for o in over):
+            for o in over:
+                staves.remove(o)
             staves.append(st)
     # a "staff" with no measure box and no note on it is lines that are not one (a ruled line, a border, a scratch)
     notes = [s for s in syms if s.fam in ("note", "rest") and s.p >= 0.5]
