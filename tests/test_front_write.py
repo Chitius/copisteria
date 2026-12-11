@@ -383,3 +383,35 @@ def test_a_pale_opening_line_joins_two_staves_and_a_white_gap_does_not():
     pale = front.build(dets, 620, 360, image=Image.fromarray(page))
     assert [len(sy.staves) for sy in white.systems] == [1, 1]
     assert [len(sy.staves) for sy in pale.systems] == [2]
+
+
+def _fake_staff_map(tops, sp=10.0, x0=0, x1=400):
+    import numpy as np
+    from copisteria.vision.page.staves import Line, Staff, StaffMap
+    return StaffMap(
+        staves=[Staff([Line(y=t + k * sp, x0=x0, x1=x1, thickness=1, score=0.9) for k in range(5)]) for t in tops],
+        lines=[],
+        profile=np.zeros(1),
+        ink_threshold=0,
+        cover_threshold=0.0,
+    )
+
+
+def test_ink_staves_counts_only_bar_matched_staves_against_coverage(monkeypatch):
+    import numpy as np
+    from copisteria.vision.page import staves as stave_mod
+    dets = staff_row(100, [0, 150, 300]) + staff_row(200, [0, 150, 300]) + staff_row(300, [0, 150, 300])
+    syms = front.merge(dets)
+    monkeypatch.setattr(stave_mod, "find_staves", lambda _im: _fake_staff_map([100, 200, 10, 420]))
+    assert front._ink_staves_from(np.full((500, 400), 255, np.uint8), np.zeros((500, 400), np.uint8), syms) is None
+
+
+def test_unclaimed_measure_row_replaces_overlapping_empty_ink_staff(monkeypatch):
+    import numpy as np
+    from copisteria.vision.page import staves as stave_mod
+    ys = [100, 200, 300, 400, 500]
+    dets = [d for y in ys for d in staff_row(y, [0, 150, 300])]
+    syms = front.merge(dets)
+    monkeypatch.setattr(stave_mod, "find_staves", lambda _im: _fake_staff_map([100, 200, 300, 400, 525]))
+    out = front._ink_staves_from(np.full((600, 400), 255, np.uint8), np.zeros((600, 400), np.uint8), syms)
+    assert out is not None and len(out) == 5 and all(st.bars for st in out)
