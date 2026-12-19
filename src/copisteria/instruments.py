@@ -196,7 +196,7 @@ def ensemble_of(context) -> str | None:
 def _load():
     if _TABLE:
         return
-    rows = json.loads(_JSON.read_text())
+    rows = json.loads(_JSON.read_text(encoding="utf-8"))
     # index order = preference order on collisions: everyday instruments first, then shorter ids
     def pref(r):
         g = set(r.get("genres", ()))
