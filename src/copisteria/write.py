@@ -1301,6 +1301,12 @@ def _part_names(rd: Reading, plans: list, texts: list, place: list) -> list[str 
 
 def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None, image=None) -> str:
     """``image``: the page (PIL image or grey array), for what is read off the ink here (dashes after words)."""
+    from .scorepipe_fixes import enabled
+
+    if enabled("grand_staff_brace_recovery"):
+        from .scorepipe_fixes.staves_grid import recover_missing_grand_staff_braces
+
+        recover_missing_grand_staff_braces(rd, image)
     L = rd.layout
     plans = _plan_parts(rd)
     texts = texts or []
@@ -1636,9 +1642,28 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
                     _sub(ne, "duration", units(bar_len))
                     _sub(ne, "voice", 1)
     ET.indent(root)
-    return '<?xml version="1.0" encoding="UTF-8"?>\n' + \
+    xml = '<?xml version="1.0" encoding="UTF-8"?>\n' + \
         '<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 4.0 Partwise//EN" ' \
         '"http://www.musicxml.org/dtds/partwise.dtd">\n' + ET.tostring(root, encoding="unicode")
+    if enabled("fast_runs"):
+        fast_run_measures = getattr(rd, "_omr_fast_run_measures", None)
+        if fast_run_measures:
+            from .scorepipe_fixes.fast_runs import split_untyped_rests_xml
+
+            xml = split_untyped_rests_xml(xml, fast_run_measures)
+    if enabled("tremolos"):
+        tremolos = getattr(rd, "_omr_tremolos", None)
+        if tremolos:
+            from .scorepipe_fixes.tremolos import apply_tremolo_xml
+
+            xml = apply_tremolo_xml(xml, tremolos)
+    if enabled("triplets"):
+        incomplete_triplets = getattr(rd, "_omr_incomplete_triplets", None)
+        if incomplete_triplets:
+            from .scorepipe_fixes.triplets import apply_incomplete_triplet_xml
+
+            xml = apply_incomplete_triplet_xml(xml, incomplete_triplets)
+    return xml
 
 
 def _direction(meas, d, staff_no):

@@ -107,4 +107,40 @@ def read_revised(dets, width, height, model, device="cpu", attention=True, image
     if cuts:
         rd = read.read(dets, width, height, model, device=device, attention=attention, image=image, cuts=cuts, **kw)
         rd.revised = cuts
+    return _apply_fork_reading_fixes(rd, image)
+
+
+def _apply_fork_reading_fixes(rd, image):
+    """Apply the portable scorepipe reading hooks; gated per feature group for A/B runs."""
+    from .scorepipe_fixes import enabled
+
+    if enabled("inside_staff_positions"):
+        from .scorepipe_fixes.assign import fix_inside_staff_positions
+
+        fix_inside_staff_positions(rd)
+
+    fast_run_measures: set[int] = set()
+    if enabled("fast_runs"):
+        from .scorepipe_fixes.fast_runs import normalize_fast_beamed_runs
+
+        normalize_fast_beamed_runs(rd, image, touched_measures=fast_run_measures)
+    tremolos = []
+    if enabled("tremolos"):
+        from .scorepipe_fixes.tremolos import normalize_two_note_tremolos
+
+        tremolos = normalize_two_note_tremolos(rd, image)
+    incomplete_triplets = []
+    if enabled("triplets"):
+        from .scorepipe_fixes.triplets import normalize_beamed_triplets
+
+        incomplete_triplets = normalize_beamed_triplets(rd, image)
+    try:
+        if fast_run_measures:
+            rd._omr_fast_run_measures = fast_run_measures
+        if tremolos:
+            rd._omr_tremolos = tremolos
+        if incomplete_triplets:
+            rd._omr_incomplete_triplets = incomplete_triplets
+    except AttributeError:
+        pass
     return rd

@@ -762,6 +762,16 @@ def _ink_staves_from(page, gray, syms: list[Sym]) -> list[Staff] | None:
     for st in staves:
         st.bars.sort(key=lambda i: syms[i].cx)
     staves.sort(key=lambda st: st.mid)
+    from .scorepipe_fixes import enabled
+
+    if enabled("restore_dropped_staves"):
+        import sys
+
+        from .scorepipe_fixes.staves_grid import restore_dropped_staves
+
+        # Put back silent staves the ink filter dropped, after the coverage guard above; the
+        # grid check refuses anything overlapping an already-kept staff.
+        staves = restore_dropped_staves(sys.modules[__name__], page, staves)
     return staves
 
 
@@ -925,6 +935,16 @@ def _assign(syms: list[Sym], staves: list[Staff], only: list[Sym] | None = None)
                 best, bc, bbar = k, d, j
         if best >= 0 and bc <= ASSIGN_MAX_SP:
             s.staff, s.bar = best, bbar
+    from .scorepipe_fixes import enabled
+
+    if enabled("assign_inside_staff"):
+        from .scorepipe_fixes.assign import fix_inside_staff_assignments
+
+        fix_inside_staff_assignments(syms, staves, _band, only=only)
+    if enabled("assign_ottava_staff"):
+        from .scorepipe_fixes.assign import fix_ottava_staff_assignments
+
+        fix_ottava_staff_assignments(syms, staves, _band, only=only)
 
 
 CAND_SKIP = ("measure", "barLine")         # structure is decided before candidates join
