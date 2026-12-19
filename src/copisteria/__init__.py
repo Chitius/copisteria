@@ -1,6 +1,7 @@
 """copisteria: optical music recognition reader.
 
-``FORK_FEATURES`` advertises the general OMR fixes wired into this fork.
+``FORK_FEATURES`` advertises the default-on general OMR fixes verified on the
+351-page OMR-NED ablation and wired into this fork.
 """
 
 FORK_FEATURES: frozenset[str] = frozenset({
@@ -12,8 +13,14 @@ FORK_FEATURES: frozenset[str] = frozenset({
     "cross_voice_spanners",
     "assign_inside_staff",
     "assign_ottava_staff",
-    "inside_staff_positions",
-    "fast_runs",
     "tremolos",
-    "triplets",
+    "chop_preserve_spanners",
+    "octave_clamp",
+    "octave_pedal_guard",
+    "expression_dash_octave_guard",
+    "dedupe_spanners",
+    "classical_pedal_pairing",
+    "outlier_pitch_guard",
+    "shared_noteheads",
+    "measure_neighbor_peaks",
 })

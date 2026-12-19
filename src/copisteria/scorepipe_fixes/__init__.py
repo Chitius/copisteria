@@ -65,15 +65,17 @@ from .triplets import (
 
 #: Feature groups wired into ``front`` / ``revise`` / ``write``; set a key to ``False`` to
 #: disable just that group for an A/B benchmark run.
+#: ``inside_staff_positions``, ``fast_runs`` and ``triplets`` default to ``False`` (opt-in)
+#: after 351-page OMR-NED ablation showed regressions from those three ported heuristics.
 FIX_FLAGS: dict[str, bool] = {
     "assign_inside_staff": True,
     "assign_ottava_staff": True,
-    "inside_staff_positions": True,
+    "inside_staff_positions": False,
     "restore_dropped_staves": True,
     "grand_staff_brace_recovery": True,
-    "fast_runs": True,
+    "fast_runs": False,
     "tremolos": True,
-    "triplets": True,
+    "triplets": False,
     "octave_pedal_guard": True,
     "expression_dash_octave_guard": True,
     "dedupe_spanners": True,

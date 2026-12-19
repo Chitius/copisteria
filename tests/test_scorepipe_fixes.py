@@ -85,39 +85,32 @@ def test_fork_features_lists_all_wired_groups():
         "cross_voice_spanners",
         "assign_inside_staff",
         "assign_ottava_staff",
-        "inside_staff_positions",
-        "fast_runs",
         "tremolos",
-        "triplets",
+        "chop_preserve_spanners",
+        "octave_clamp",
+        "octave_pedal_guard",
+        "expression_dash_octave_guard",
+        "dedupe_spanners",
+        "classical_pedal_pairing",
+        "outlier_pitch_guard",
+        "shared_noteheads",
+        "measure_neighbor_peaks",
     })
-    assert {
-        "assign_inside_staff",
-        "assign_ottava_staff",
-        "inside_staff_positions",
-        "restore_dropped_staves",
-        "grand_staff_brace_recovery",
-        "fast_runs",
-        "tremolos",
-        "triplets",
-    } <= set(FIX_FLAGS)
-    assert FORK_FEATURES <= (set(FIX_FLAGS) | {
-        "non_overlapping_staves",
-        "ink_staves_coverage_guard",
-        "mid_bar_clef_state",
-        "cross_voice_spanners",
-    })
+    assert {k for k, v in FIX_FLAGS.items() if v} <= FORK_FEATURES
+    assert not any(FIX_FLAGS[k] for k in ("inside_staff_positions", "fast_runs", "triplets"))
 
 
 def test_fix_flags_and_env_kill_switch(monkeypatch):
     monkeypatch.delenv("COPISTERIA_DISABLE_FORK_FIXES", raising=False)
     assert not fixes_disabled()
-    assert enabled("fast_runs") and enabled("restore_dropped_staves")
+    assert enabled("restore_dropped_staves") and enabled("outlier_pitch_guard")
+    assert not enabled("fast_runs") and not enabled("triplets") and not enabled("inside_staff_positions")
     monkeypatch.setenv("COPISTERIA_DISABLE_FORK_FIXES", "1")
     assert fixes_disabled()
-    assert not enabled("fast_runs")
+    assert not enabled("restore_dropped_staves")
     monkeypatch.delenv("COPISTERIA_DISABLE_FORK_FIXES")
-    monkeypatch.setitem(FIX_FLAGS, "fast_runs", False)
-    assert not enabled("fast_runs")
+    monkeypatch.setitem(FIX_FLAGS, "restore_dropped_staves", False)
+    assert not enabled("restore_dropped_staves")
     assert enabled("tremolos")
 
 
@@ -236,6 +229,7 @@ def test_revise_applies_reading_hooks_and_honors_disable(monkeypatch):
     monkeypatch.setattr(revise, "missed_bar_lines", lambda _rd, _image: {})
     monkeypatch.setattr(read, "read", lambda *args, **kwargs: rd)
     monkeypatch.delenv("COPISTERIA_DISABLE_FORK_FIXES", raising=False)
+    monkeypatch.setitem(FIX_FLAGS, "inside_staff_positions", True)
     assert revise.read_revised([], 300, 300, model=None) is rd
     assert tok[1]["pos"]["v"] == 1
 
@@ -636,6 +630,7 @@ def test_write_applies_fast_run_xml_split_from_reading_attributes(monkeypatch):
     plain = write.write(rd)
     assert '<rest />' in plain and "<type>half</type>" not in plain
     rd._omr_fast_run_measures = {1}
+    monkeypatch.setitem(FIX_FLAGS, "fast_runs", True)
     split = write.write(rd)
     assert '<rest />' in split and "<type>half</type>" in split
     monkeypatch.setenv("COPISTERIA_DISABLE_FORK_FIXES", "1")
