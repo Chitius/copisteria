@@ -573,3 +573,148 @@ def test_unclaimed_measure_row_replaces_overlapping_empty_ink_staff(monkeypatch)
     monkeypatch.setattr(stave_mod, "find_staves", lambda _im: _fake_staff_map([100, 200, 300, 400, 525]))
     out = front._ink_staves_from(np.full((600, 400), 255, np.uint8), np.zeros((600, 400), np.uint8), syms)
     assert out is not None and len(out) == 5 and all(st.bars for st in out)
+
+
+def _span_bar(*extra):
+    """One 4/4 bar of four quarter Bs with the given extra detections (spanners / pedal / octave)."""
+    xs = (50, 110, 170, 230)
+    dets = staff_row(100, [0, 260]) + [det("meterSig_4_4", (10, 100, 20, 140))]
+    dets += [det("note_quarter", (x - 5, 115, x + 5, 125), staff_position=0) for x in xs]
+    dets += list(extra)
+    L = front.build(dets, 400, 300)
+    real = {"real": {"p": 1.0, "det": 1.0, "ev": 0}}
+    tok = {}
+    for s in L.syms:
+        if s.fam == "measure":
+            tok[s.i] = {**real, "cls": {"v": "measure"}, "key": {"v": 0}, "time": {"v": "4/4"}, "clef": {"v": "G2"}}
+        elif s.fam == "meterSig":
+            tok[s.i] = {**real, "cls": {"v": "meterSig_4_4"}}
+        elif s.fam in ("octave", "pedal"):
+            tok[s.i] = {**real, "cls": {"v": s.cls}}
+        else:
+            tok[s.i] = {**real, "cls": {"v": "note_quarter"}, "dots": {"v": 0}, "pos": {"v": 0},
+                        "voice": {"v": 1}, "tup": {"v": "none"}, "alter": {"v": 0},
+                        "grace": {"v": "none"}, "chord": 0.0, "tie": 0.0}
+    return L, tok
+
+
+def _measure_xml(L, tok, texts=None):
+    return ET.fromstring(write.write(_reading(L, tok), texts=texts).split("\n", 2)[2]).find(".//measure")
+
+
+def test_octave_below_staff_starting_at_pedal_is_ignored():
+    # Issue #12: the detector read the pedal line below the staff as an 8vb line starting at "Ped."
+    L, tok = _span_bar(det("pedal", (40, 146, 52, 158)),
+                       det("octave_8b", (40, 145, 220, 157)))
+    meas = _measure_xml(L, tok)
+    assert meas.findall(".//octave-shift") == []
+    assert [el.get("type") for el in meas.findall(".//pedal")] == ["start", "stop"]
+    assert [n.findtext("pitch/octave") for n in meas.findall("note")] == ["4", "4", "4", "4"]
+
+
+def test_octave_below_staff_overlapping_a_later_pedal_is_kept():
+    L, tok = _span_bar(det("octave_8b", (10, 145, 230, 157)),
+                       det("pedal", (162, 146, 176, 158)))
+    meas = _measure_xml(L, tok)
+    assert [el.get("type") for el in meas.findall(".//octave-shift")] == ["up", "stop"]
+    assert [n.findtext("pitch/octave") for n in meas.findall("note")] == ["3", "3", "3", "3"]
+    assert [el.get("type") for el in meas.findall(".//pedal")] == ["start", "stop"]
+
+
+def test_octave_aligned_with_cresc_word_is_ignored():
+    L, tok = _span_bar(det("octave_8a", (65, 80, 220, 92)))
+    texts = [{"role": "dir", "text": "cresc.", "xyxy": [35, 82, 65, 94]}]
+    meas = _measure_xml(L, tok, texts=texts)
+    assert meas.findall(".//octave-shift") == []
+    assert [n.findtext("pitch/octave") for n in meas.findall("note")] == ["4", "4", "4", "4"]
+
+
+def test_classical_ped_pair_merges_but_wide_bracket_stays():
+    # Ped. (w=2.4 sp) + * (w=1.4 sp) at the same height merge into one span over notes 1-2
+    L, tok = _span_bar(det("pedal", (48, 146, 72, 158)),
+                       det("pedal", (120, 147, 134, 159)))
+    meas = _measure_xml(L, tok)
+    assert [el.get("type") for el in meas.findall(".//pedal")] == ["start", "stop"]
+    children = list(meas)
+    p_stop = next(i for i, ch in enumerate(children) if ch.find(".//pedal[@type='stop']") is not None)
+    notes_before_stop = [ch for ch in children[:p_stop] if ch.tag == "note"]
+    assert len(notes_before_stop) == 2
+    # a wide bracket-style pedal box (w=6 sp) is left alone, not paired with a later lone "*"
+    L, tok = _span_bar(det("pedal", (40, 146, 100, 158)),
+                       det("pedal", (220, 146, 234, 158)))
+    meas = _measure_xml(L, tok)
+    assert [el.get("type") for el in meas.findall(".//pedal")] == ["start", "stop", "start", "stop"]
+
+
+def test_overlapping_duplicate_pedal_and_octave_boxes_are_deduplicated():
+    # two overlapping pedal readings (IoU < 0.5, so both survive front.merge) merge into one span
+    L, tok = _span_bar(det("pedal", (40, 146, 150, 158)),
+                       det("pedal", (100, 146, 180, 158)))
+    meas = _measure_xml(L, tok)
+    assert [el.get("type") for el in meas.findall(".//pedal")] == ["start", "stop"]
+    # two overlapping 8va readings merge, so notes are shifted one octave (not two)
+    L, tok = _span_bar(det("octave_8a", (40, 80, 150, 92)),
+                       det("octave_8a", (100, 80, 180, 92)))
+    meas = _measure_xml(L, tok)
+    assert [el.get("type") for el in meas.findall(".//octave-shift")] == ["down", "stop"]
+    assert [n.findtext("pitch/octave") for n in meas.findall("note")] == ["5", "5", "5", "4"]
+
+
+def test_outlier_staff_position_falls_back_to_geometry():
+    st = front.Staff(bars=[], sp=10.0, y0=100, y1=140, x0=0, x1=100)   # mid = 120
+    assert write._safe_staff_pos(28, st.mid, st) == 0
+    assert write._safe_staff_pos(28, st.mid - 15, st) == 3              # above the middle line is positive
+    assert write._safe_staff_pos(10, st.mid, st) == 10                  # a plausible reading is untouched
+    dets = staff_row(100, [0, 200]) + [det("note_quarter", (50, 115, 60, 125), staff_position=0)]
+    L = front.build(dets, 300, 300)
+    tok = _tokens(L)
+    note = next(s for s in L.syms if s.fam == "note")
+    tok[note.i]["pos"] = {"v": 28}
+    root = ET.fromstring(write.write(_reading(L, tok)).split("\n", 2)[2])
+    p = root.find(".//note/pitch")
+    assert (p.findtext("step"), p.findtext("octave")) == ("B", "4")
+
+
+def test_shared_head_emits_in_both_voices_of_a_two_voice_bar():
+    dets = staff_row(100, [0, 200]) + [
+        det("note_quarter", (45, 115, 55, 125), staff_position=0, stem_dir="both"),
+        det("note_quarter", (95, 115, 105, 125), staff_position=0, stem_dir="up"),
+    ]
+    L = front.build(dets, 300, 300)
+    tok = _tokens(L)
+    for s in L.syms:
+        if s.fam == "note" and s.cx > 75:
+            tok[s.i]["voice"] = {"v": 2}
+    rd = _reading(L, tok)
+    evs, _, _ = write._events(rd, 0, 0, "G2", 0, [])
+    shared = [e for e in evs if e.kind == "note" and abs(e.x - 50) < 1]
+    assert {(e.voice, e.stem, e.copied) for e in shared} == {(1, "up", False), (2, "down", True)}
+    root = ET.fromstring(write.write(rd).split("\n", 2)[2])
+    got = [(n.findtext("voice"), n.findtext("stem")) for n in root.findall(".//note") if n.find("pitch") is not None]
+    assert got.count(("1", "up")) == 1 and got.count(("2", "down")) == 1 and got.count(("2", "up")) == 1
+    assert len(got) == 3
+
+
+def test_shared_head_does_not_invent_voice_two_in_a_single_voice_bar():
+    dets = staff_row(100, [0, 200]) + [
+        det("note_quarter", (50, 115, 60, 125), staff_position=0, stem_dir="both"),
+    ]
+    L = front.build(dets, 300, 300)
+    tok = _tokens(L)
+    root = ET.fromstring(write.write(_reading(L, tok)).split("\n", 2)[2])
+    pitched = [n for n in root.findall(".//note") if n.find("pitch") is not None]
+    assert len(pitched) == 1
+    assert {n.findtext("voice") for n in root.findall(".//note")} == {"1"}
+    assert pitched[0].find("stem") is None
+
+
+def test_shared_chord_note_does_not_attach_to_unrelated_voice_two_note():
+    E = write.Event
+    events = [
+        E(x=20, kind="note", typ="quarter", voice=2, si=1, onset=0.0),
+        E(x=80, kind="note", typ="quarter", voice=1, si=2, chord=False, onset=1.0),
+        E(x=80, kind="note", typ="quarter", voice=1, si=3, chord=True, onset=1.0),
+    ]
+    out = write._expand_shared_heads(events, {3}, sp=10.0)
+    copies = [e for e in out if e.copied]
+    assert len(copies) == 1 and copies[0].voice == 2 and copies[0].chord is False

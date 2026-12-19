@@ -133,6 +133,22 @@ def _pitch(clef: str, pos: int) -> tuple[str, int]:
     return STEPS[idx % 7], idx // 7
 
 
+POS_SAT = 18                     # |pos| where the position reading saturates (7+ ledger lines)
+POS_GEOM_GAP = 4                 # a saturated reading this far from the head's geometry is not believed
+
+
+def _safe_staff_pos(pos: int, cy: float, st) -> int:
+    """Issue #11: a saturated staff-position reading (|pos| >= POS_SAT) falls back to the head's geometric staff
+    position when that lies inside the vocabulary and differs from the reading by POS_GEOM_GAP or more. Higher
+    pitch is smaller y, so pos = (st.mid - cy) / (st.sp / 2)."""
+    if abs(pos) < POS_SAT:
+        return pos
+    geom_pos = round((st.mid - cy) / (st.sp / 2.0))
+    if abs(geom_pos) < POS_SAT and abs(pos - geom_pos) >= POS_GEOM_GAP:
+        return geom_pos
+    return pos
+
+
 @dataclass
 class PartPlan:
     staves: list[int]                  # staff positions (within a system) of this part's staves
@@ -353,6 +369,42 @@ def _texts_near(texts, box, sp):
     return None
 
 
+STEMLESS = ("long", "breve", "whole")
+
+
+def _expand_shared_heads(events: list[Event], shared: set[int], sp: float = 10.0) -> list[Event]:
+    """Issue #16: a notehead read with stem_dir == "both" is a head shared by voice 1 (stem up) and voice 2
+    (stem down). Emit it in both voices only when the bar already has a secondary voice (so a misread single stem
+    cannot invent a phantom voice 2); the duplicate is marked copied so spanners and ties stay on the original."""
+    if len({e.voice for e in events}) < 2:
+        return events
+    v2_notes = [e for e in events if e.kind == "note" and e.grace == "none" and e.voice == 2]
+    out: list[Event] = []
+    for e in events:
+        if not (e.kind == "note" and e.grace == "none" and e.si in shared):
+            out.append(e)
+            continue
+        stem_up = "" if e.typ in STEMLESS else "up"
+        stem_down = "" if e.typ in STEMLESS else "down"
+        # Only mark the voice-2 copy as a chord member when voice 2 already has a head at the same x/onset.
+        copy_chord = False
+        if e.chord:
+            copy_chord = any(
+                (e.onset is not None and o.onset is not None and abs(o.onset - e.onset) < 1e-4)
+                or abs(o.x - e.x) < 0.55 * sp
+                for o in v2_notes
+            )
+        copy = Event(x=e.x, kind=e.kind, typ=e.typ, dots=e.dots, voice=2, chord=copy_chord, grace=e.grace,
+                     tup=e.tup, step=e.step, octave=e.octave, alter=e.alter, unpitched=e.unpitched, dur=e.dur,
+                     si=e.si, stem=stem_down, copied=True, onset=e.onset, onset_p=e.onset_p, dist=e.dist)
+        e.voice = 1
+        e.stem = stem_up
+        out.append(e)
+        out.append(copy)
+        v2_notes.append(copy)
+    return out
+
+
 def _events(rd: Reading, staff: int, bar: int, clef: str, key: int, texts) -> tuple[list[Event], list, dict]:
     """The bar's events, plus its directions [(x, kind, payload)] and bar-line marks."""
     L = rd.layout
@@ -379,7 +431,9 @@ def _events(rd: Reading, staff: int, bar: int, clef: str, key: int, texts) -> tu
             for x, cc in mid_clefs:
                 if x < s.cx:
                     cur = cc
-            pos = r["pos"]["v"]
+            from .scorepipe_fixes import enabled
+
+            pos = _safe_staff_pos(r["pos"]["v"], s.cy, st) if enabled("outlier_pitch_guard") else r["pos"]["v"]
             step, octv = _pitch(cur, pos)
             alt = r["alter"]["v"]
             alt = key_alter(step, key) if alt == "key" else alt
@@ -429,6 +483,12 @@ def _events(rd: Reading, staff: int, bar: int, clef: str, key: int, texts) -> tu
             best = min(cands, key=lambda e: abs(e.x - x))
             best.marks.append(c)
     dirs = [d for d in dirs if d[1] != "mark"]
+    from .scorepipe_fixes import enabled
+
+    if enabled("shared_noteheads"):
+        shared = {s.i for s in syms if s.attrs.get("stem_dir") == "both"}
+        if shared:
+            events = _expand_shared_heads(events, shared, sp=sp)
     return events, dirs, marks
 
 
@@ -621,6 +681,168 @@ def _drawn_ties(rd: Reading, pairs: list) -> set:
 BEAM_REACH = 0.7                # how far past a beam box's ends a stem may stand (staff spaces)
 
 
+@dataclass
+class _Span:
+    """An effective spanner span (the writer's own copy, so the reading is never mutated)."""
+    staff: int
+    cls: str
+    box: tuple[float, float, float, float]
+    p: float = 1.0
+
+    @property
+    def cx(self) -> float:
+        return (self.box[0] + self.box[2]) / 2
+
+    @property
+    def cy(self) -> float:
+        return (self.box[1] + self.box[3]) / 2
+
+
+# A dashed expression line (``cresc. ----``) is not an ottava: the word's last token names a direction and no
+# ottava numeral appears in its text.  Matching the geometry of octaves.fix_text_line_octaves (page pixels).
+EXPRESSION_WORDS = frozenset({
+    "cresc", "crescendo", "decresc", "decrescendo", "dim", "diminuendo", "rit", "ritardando", "riten",
+    "rall", "rallentando", "accel", "accelerando", "string", "stringendo", "allarg", "allargando",
+    "slarg", "slargando", "cal", "calando", "smorz", "smorzando", "morendo", "sost", "sostenuto",
+    "lentando", "precipitando", "incalzando", "molto", "poco", "ten", "tenuto",
+})
+OTTAVA_TEXT = ("8", "15", "22", "ott", "loco", "va", "vb", "ma", "mb")
+GAP_PX = 30.0
+BAND_PX = 30.0
+
+
+def _expression_word_boxes(texts) -> list[tuple[float, float, float, float]]:
+    """Boxes of the OCR words that own a dashed expression line (not ottava wording)."""
+    out = []
+    for token in texts or ():
+        if not isinstance(token, dict):
+            continue
+        raw = str(token.get("text") or "").strip().lower().rstrip(".:,;")
+        if not raw or raw.split()[-1] not in EXPRESSION_WORDS:
+            continue
+        if any(m in raw for m in OTTAVA_TEXT):
+            continue
+        box = token.get("xyxy")
+        if not isinstance(box, (list, tuple)) or len(box) != 4:
+            continue
+        try:
+            out.append(tuple(float(v) for v in box))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _octave_is_expression_line(box, word_boxes, gap_px: float = GAP_PX, band_px: float = BAND_PX) -> bool:
+    """True when an octave spanner's left edge opens a printed expression word's dashed line."""
+    for wx0, wy0, wx1, wy1 in word_boxes:
+        if not (wx1 - 0.2 * gap_px <= float(box[0]) <= wx1 + gap_px):
+            continue
+        if not (wy0 - band_px <= float(box[3]) and float(box[1]) <= wy1 + band_px):
+            continue
+        return True
+    return False
+
+
+def _octave_is_misread_pedal(span, pedals, sp: float, mid: float) -> bool:
+    """Issue #12: an octave line below the staff whose left edge starts at a real pedal mark is that pedal line."""
+    if span.cy <= mid:
+        return False
+    for p in pedals:
+        if abs(p.cy - span.cy) > 3.0 * sp:
+            continue
+        if abs(p.box[0] - span.box[0]) <= 2.5 * sp or \
+                p.box[0] - sp <= span.box[0] <= p.box[2] + 1.5 * sp:
+            return True
+    return False
+
+
+def _effective_octave_key(span, staves) -> str:
+    """A plain ``octave_8`` on the upper/lower side of the staff is that side's octave direction."""
+    name = str(span.cls or "").strip().lower()
+    if name in ("octave_8a", "octave_8b", "octave_15a", "octave_15b"):
+        return name
+    if 0 <= span.staff < len(staves):
+        return "octave_8a" if span.cy < float(staves[span.staff].mid) else "octave_8b"
+    return name
+
+
+def _dedupe_spans(spans: list[_Span], staves: list, kind: str) -> list[_Span]:
+    """Merge horizontally overlapping same-staff octave (same direction) or pedal spanners, as spanners.py does."""
+    groups: dict = {}
+    for s in spans:
+        key = (s.staff, _effective_octave_key(s, staves)) if kind == "octave" else (s.staff, kind)
+        groups.setdefault(key, []).append(s)
+    out: list[_Span] = []
+    for (staff_idx, _), items in groups.items():
+        if len(items) == 1:
+            out.append(items[0])
+            continue
+        sp = float(staves[staff_idx].sp) if 0 <= staff_idx < len(staves) else 10.0
+        items.sort(key=lambda s: (float(s.box[0]), -float(s.box[2])))
+        kept = items[0]
+        out.append(kept)
+        for s in items[1:]:
+            kx0, ky0, kx1, ky1 = (float(v) for v in kept.box)
+            sx0, sy0, sx1, sy1 = (float(v) for v in s.box)
+            overlaps = sx0 <= kx1 - 0.25 * sp if kind == "pedal" else sx0 <= kx1 + 0.5 * sp
+            if overlaps:
+                kept.box = (min(kx0, sx0), min(ky0, sy0), max(kx1, sx1), max(ky1, sy1))
+                kept.p = max(kept.p, s.p)
+            else:
+                kept = s
+                out.append(kept)
+    return out
+
+
+def pair_classical_pedals(pedals: list[_Span], staves: list) -> list[_Span]:
+    """Merge classical engraved ``Ped.`` + ``*`` detections (one YOLO class) into one pedal span.
+
+    Only consecutive narrow same-staff boxes are considered (not wide bracket-style pedals), and only when the
+    left one is clearly wider than the right one (a Ped. glyph starts a pedal, a narrow ``*`` releases it).
+    """
+    out: list[_Span] = []
+    by_staff: dict[int, list[_Span]] = {}
+    for p in pedals:
+        by_staff.setdefault(p.staff, []).append(p)
+    for staff_idx, items in by_staff.items():
+        sp = float(staves[staff_idx].sp) if 0 <= staff_idx < len(staves) else 10.0
+        items.sort(key=lambda p: (float(p.box[0]), float(p.box[2])))
+        narrow, wide = [], []
+        for p in items:
+            w = float(p.box[2]) - float(p.box[0])
+            (narrow if w <= 3.0 * sp else wide).append(p)
+        out.extend(wide)
+
+        def pairs(p1: _Span, p2: _Span) -> bool:
+            w1 = float(p1.box[2]) - float(p1.box[0])
+            w2 = float(p2.box[2]) - float(p2.box[0])
+            if w1 < 1.25 * w2 or w2 > 2.0 * sp:
+                return False
+            if abs(p1.cy - p2.cy) > 2.5 * sp:
+                return False
+            gap = p2.cx - p1.cx
+            if not (0.5 * sp <= gap <= 35.0 * sp):
+                return False
+            if any(w.box[0] <= p2.cx and w.box[2] >= p1.cx for w in wide):
+                return False
+            return True
+
+        i = 0
+        while i < len(narrow):
+            p1 = narrow[i]
+            if i + 1 < len(narrow) and pairs(p1, narrow[i + 1]):
+                p2 = narrow[i + 1]
+                box = (float(p1.box[0]), min(float(p1.box[1]), float(p2.box[1])),
+                       max(float(p1.box[2]), float(p2.box[2])),
+                       max(float(p1.box[3]), float(p2.box[3])))
+                out.append(_Span(staff=staff_idx, cls="pedal", box=box, p=max(p1.p, p2.p)))
+                i += 2
+            else:
+                out.append(p1)
+                i += 1
+    return out
+
+
 def _attach(rd: Reading, built: list, plans: list, texts: list, place: list, mask=None) -> None:
     """Page-wide marks attached to the notes they belong to, by position: beams (the notes under a beam box,
     levels from their types), slurs (the notes nearest a curve's two ends, unless the model read that curve's
@@ -765,6 +987,37 @@ def _attach(rd: Reading, built: list, plans: list, texts: list, place: list, mas
             a.pre.append(start_dir)
             z.post.append(stop_dir)
 
+    from .scorepipe_fixes import enabled
+
+    def span_p(orig) -> float:
+        try:
+            return float(rd.tok[orig.i].get("real", {}).get("p", 0.0))
+        except (KeyError, TypeError, AttributeError):
+            return 0.0
+
+    raw_pedals = [_Span(s.staff, "pedal", tuple(s.box), span_p(s)) for s in spanners
+                  if _cls(rd, s.i) == "pedal"]
+    raw_octaves = [_Span(s.staff, _cls(rd, s.i), tuple(s.box), span_p(s)) for s in spanners
+                   if _cls(rd, s.i) in OCTAVE or _cls(rd, s.i) == "octave_8"]
+    use_pedal_guard = enabled("octave_pedal_guard")
+    use_expr_guard = enabled("expression_dash_octave_guard")
+    word_boxes = _expression_word_boxes(texts) if use_expr_guard else []
+    octaves = []
+    for s in raw_octaves:
+        sp = L.staves[s.staff].sp
+        mid = L.staves[s.staff].mid
+        if use_pedal_guard and _octave_is_misread_pedal(s, [p for p in raw_pedals if p.staff == s.staff], sp, mid):
+            continue
+        if word_boxes and _octave_is_expression_line(s.box, word_boxes):
+            continue
+        octaves.append(s)
+    pedals = raw_pedals
+    if enabled("dedupe_spanners"):
+        octaves = _dedupe_spans(octaves, L.staves, "octave")
+        pedals = _dedupe_spans(pedals, L.staves, "pedal")
+    if enabled("classical_pedal_pairing"):
+        pedals = pair_classical_pedals(pedals, L.staves)
+
     for s in spanners:
         c = _cls(rd, s.i)
         sp = L.staves[s.staff].sp
@@ -774,21 +1027,25 @@ def _attach(rd: Reading, built: list, plans: list, texts: list, place: list, mas
                 ls = sym[e.si]
                 if s.box[2] - 0.5 * sp <= ls.cx <= s.box[2] + 3 * sp and s.box[1] - sp <= ls.cy <= s.box[3] + sp:
                     e.arpeggiate = True
-        elif c in OCTAVE or c == "octave_8":
-            shift, typ, size = OCTAVE.get(c, (1, "down", 8) if s.cy < L.staves[s.staff].mid else (-1, "up", 8))
-            inside = [e for e in evs if s.box[0] - sp <= sym[e.si].cx <= s.box[2] + sp]
-            if inside:
-                for e in inside:
-                    e.octave += shift
-                place_span(inside[0], inside[-1], sp, ("octave", (typ, size), shift < 0),
-                           ("octave", ("stop", size), shift < 0))
-        elif c == "pedal":
-            inside = [e for e in evs if s.box[0] - sp <= sym[e.si].cx <= s.box[2] + sp]
-            if inside:
-                place_span(inside[0], inside[-1], sp, ("pedal", "start", True), ("pedal", "stop", True))
         elif c in ("repeatMark_segno", "repeatMark_coda") and evs:
             e = min(evs, key=lambda e: abs(sym[e.si].cx - s.cx))
             e.pre.append(("segno" if c.endswith("segno") else "coda", None, False))
+    for s in octaves:
+        sp = L.staves[s.staff].sp
+        evs = notes_on.get(s.staff, [])
+        shift, typ, size = OCTAVE.get(s.cls, (1, "down", 8) if s.cy < L.staves[s.staff].mid else (-1, "up", 8))
+        inside = [e for e in evs if s.box[0] - sp <= sym[e.si].cx <= s.box[2] + sp]
+        if inside:
+            for e in inside:
+                e.octave += shift
+            place_span(inside[0], inside[-1], sp, ("octave", (typ, size), shift < 0),
+                       ("octave", ("stop", size), shift < 0))
+    for s in pedals:
+        sp = L.staves[s.staff].sp
+        evs = notes_on.get(s.staff, [])
+        inside = [e for e in evs if s.box[0] - sp <= sym[e.si].cx <= s.box[2] + sp]
+        if inside:
+            place_span(inside[0], inside[-1], sp, ("pedal", "start", True), ("pedal", "stop", True))
     # OCR'd words over / under a staff (tempo and expression marks): before the nearest note
     for t in texts or ():
         if t.get("role") not in ("dir", "tempo", "expression", "words"):
