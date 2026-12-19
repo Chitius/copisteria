@@ -5,8 +5,9 @@ restoration / grand-staff brace recovery, fast-run normalization, two-note tremo
 beamed triplets).  Nothing here reads a PDF vector sidecar: the octave reconciliation hook
 stays in ``scorepipe``.
 
-Feature groups can be toggled for A/B benchmarking with :data:`FIX_FLAGS`, or disabled all at
-once with the environment variable ``COPISTERIA_DISABLE_FORK_FIXES=1``.
+Feature groups can be toggled for A/B benchmarking with :data:`FIX_FLAGS`, opted in per name
+with ``COPISTERIA_ENABLE_FORK_FIXES=fast_runs,triplets``, or disabled all at once with
+``COPISTERIA_DISABLE_FORK_FIXES=1``.
 """
 
 from __future__ import annotations
@@ -88,14 +89,27 @@ FIX_FLAGS: dict[str, bool] = {
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
+def _env_feature_set(name: str) -> frozenset[str]:
+    """Parse a comma/semicolon-separated list of feature names from environment variable ``name``."""
+    raw = os.environ.get(name, "")
+    if not raw.strip():
+        return frozenset()
+    parts = (item.strip().lower() for item in raw.replace(";", ",").split(","))
+    return frozenset(p for p in parts if p)
+
+
 def fixes_disabled() -> bool:
     """True when ``COPISTERIA_DISABLE_FORK_FIXES`` requests the unmodified upstream path."""
     return os.environ.get("COPISTERIA_DISABLE_FORK_FIXES", "").strip().lower() in _TRUE_VALUES
 
 
 def enabled(feature: str) -> bool:
-    """Whether ``feature`` is enabled (module flag on and global kill switch off)."""
-    return bool(FIX_FLAGS.get(feature, False)) and not fixes_disabled()
+    """Whether ``feature`` is enabled (respecting global disable and explicit opt-in env)."""
+    if fixes_disabled():
+        return False
+    if feature in FIX_FLAGS and feature.lower() in _env_feature_set("COPISTERIA_ENABLE_FORK_FIXES"):
+        return True
+    return bool(FIX_FLAGS.get(feature, False))
 
 
 __all__ = [
