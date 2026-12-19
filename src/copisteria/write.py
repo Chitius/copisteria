@@ -34,9 +34,9 @@ REAL = 0.5
 ONSET_GAPS = os.environ.get("COPISTERIA_ONSET", "1") == "1"
 ONSET_P = float(os.environ.get("COPISTERIA_ONSET_P", "0.6"))
 RHYTHM_DECODE = os.environ.get("COPISTERIA_RHYTHM", "1") == "1"
-JOINT_RHYTHM_TOL = float(os.environ.get("COPISTERIA_JOINT_TOL", "1.0"))
-JOINT_RHYTHM_ALPHA = float(os.environ.get("COPISTERIA_JOINT_ALPHA", "1.5"))
-JOINT_RHYTHM_CONF = float(os.environ.get("COPISTERIA_JOINT_CONF", "0.7"))
+JOINT_RHYTHM_TOL = 1.0
+JOINT_RHYTHM_ALPHA = 1.5
+JOINT_RHYTHM_CONF = 0.7
 JOINT_RHYTHM_SYNC_P = 0.8          # events this sure of their model onset keep it without a cross-staff prior
 STEPS = "CDEFGAB"
 # diatonic index (octave * 7 + step) of the middle staff line under each clef
@@ -196,21 +196,26 @@ ALIGN_LABEL = 3.0      # the instrument its label names the same as the one name
 ALIGN_SHIFT = 0.01     # per place a staff moves from its count from the top: with nothing to tell, the top
 
 
-def _braced_pairs(L, sy, braces) -> set[int]:
-    """Indices i of a system's staves whose staff i and i + 1 a brace spans (and no other)."""
+def _braced_groups(L, sy, braces) -> list[list[int]]:
+    """System-relative staff-position groups spanned by braces."""
     from .scorepipe_fixes import enabled
 
     if enabled("part_plan_v2"):
-        from .scorepipe_fixes.part_plan import braced_pairs_in_system
+        from .scorepipe_fixes.part_plan import braced_groups_in_system
 
-        return braced_pairs_in_system(L, sy, braces)
-    out = set()
+        return braced_groups_in_system(L, sy, braces)
+    out = []
     for s in braces:
         cov = [i for i, k in enumerate(sy.staves) if s.box[1] - L.staves[k].sp <= L.staves[k].mid
                <= s.box[3] + L.staves[k].sp]
         if len(cov) == 2 and cov[1] == cov[0] + 1:
-            out.add(cov[0])
+            out.append(cov)
     return out
+
+
+def _braced_pairs(L, sy, braces) -> set[int]:
+    """Indices i of a system's staves whose staff i and i + 1 a brace spans."""
+    return {p for group in _braced_groups(L, sy, braces) for p in group[:-1]}
 
 
 def _opening_clef(rd: Reading, k: int) -> str | None:
@@ -232,12 +237,16 @@ def _staff_labels(rd: Reading, texts: list, braces: list) -> dict[int, str]:
     first = _first_symbols(L)
     units = []                                     # a braced pair's two staves, or one staff
     for sy in L.systems:
-        own = _braced_pairs(L, sy, braces)
+        groups = {g[0]: g for g in _braced_groups(L, sy, braces)}
         i = 0
         while i < len(sy.staves):
-            n = 2 if i in own else 1
-            units.append(sy.staves[i:i + n])
-            i += n
+            group = groups.get(i)
+            if group:
+                units.append([sy.staves[p] for p in group])
+                i = group[-1] + 1
+            else:
+                units.append([sy.staves[i]])
+                i += 1
     out: dict[int, str] = {}
     for t in cands:
         m = match(t["text"], context)
@@ -264,7 +273,7 @@ def _align_systems(rd: Reading, plans: list, texts: list | None = None) -> list[
         return []
     tmpl = max(L.systems, key=lambda sy: len(sy.staves))
     K = len(tmpl.staves)
-    pair = {pl.staves[0] for pl in plans if len(pl.staves) == 2}        # first places of the braced pairs
+    pair = {p for pl in plans if len(pl.staves) >= 2 for p in pl.staves[:-1]}   # non-last places of braced parts
     braces = [s for s in L.syms if _real(rd, s.i) and _cls(rd, s.i) == "grpSym_brace"]
     labels = _staff_labels(rd, texts or [], braces)
     t_clef = [_opening_clef(rd, k) for k in tmpl.staves]
@@ -569,7 +578,12 @@ def _decode_alters(rd: Reading, syms: list, events: list[Event], sp: float) -> N
 
 
 def _rhythm_anchors(rd: Reading) -> dict:
-    """High-confidence model onsets per (system, bar column): (staff, voice, x, onset_48, conf, symbol index)."""
+    """High-confidence model onsets of real non-chord notes per (system, bar column).
+
+    Entries are ``(staff, voice, x, onset_48, conf, symbol index)``.  Rests, whole/breve/long
+    notes (whose printed symbol is centred in the bar) and grace/chord members are excluded:
+    their x position says nothing reliable about onset alignment.
+    """
     L = rd.layout
     out: dict = {}
     if not L.systems:
@@ -585,10 +599,12 @@ def _rhythm_anchors(rd: Reading) -> dict:
         r = rd.tok.get(s.i)
         if r is None or r.get("real", {}).get("p", 0.0) < REAL:
             continue
-        fam = _fam(r.get("cls", {}).get("v", ""))
-        if fam not in ("note", "rest"):
+        cls = r.get("cls", {}).get("v", "")
+        if _fam(cls) != "note":
             continue
-        if fam == "note" and r.get("grace", {}).get("v", "none") != "none":
+        if r.get("chord", 0.0) > 0.5 or r.get("grace", {}).get("v", "none") != "none":
+            continue
+        if _type_of(cls) in ("whole", "breve", "long"):
             continue
         onset = r.get("onset")
         onset_p = r.get("onset_p", 0.0)
@@ -1672,11 +1688,7 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
     """``image``: the page (PIL image or grey array), for what is read off the ink here (dashes after words)."""
     from .scorepipe_fixes import enabled
 
-    if enabled("grand_staff_brace_recovery"):
-        from .scorepipe_fixes.staves_grid import recover_missing_grand_staff_braces
-
-        recover_missing_grand_staff_braces(rd, image)
-    if enabled("part_plan_v2"):
+    if enabled("grand_staff_brace_recovery") or enabled("part_plan_v2"):
         from .scorepipe_fixes.part_plan import recover_missing_braces_v2
 
         recover_missing_braces_v2(rd, image)
@@ -1696,10 +1708,6 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
     _sub(enc, "software", "copisteria")
     plist = _sub(root, "part-list")
     names = _part_names(rd, plans, texts, place)
-    if enabled("part_plan_v2"):
-        for n, pl in enumerate(plans):
-            if names[n] is None and len(pl.staves) == 2:
-                names[n] = "Piano"
     groups = _part_groups(rd, plans)
     for n, pl in enumerate(plans):
         for g, (a, b, sym) in enumerate(groups):

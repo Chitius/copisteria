@@ -17,19 +17,6 @@ import numpy as np
 BRACE_MIN_P = 0.15
 
 
-def _flat_levels(gray):
-    """The page with large-scale paper shading divided out, kept as grey levels."""
-    from scipy import ndimage
-
-    g = gray.astype(np.float32)
-    k = max(15, int(min(g.shape) / 30)) | 1
-    small = g[::4, ::4]
-    bg = ndimage.grey_closing(small, size=(max(3, k // 4), max(3, k // 4)))
-    bg = ndimage.uniform_filter(bg, size=max(3, k // 4))
-    bg = np.kron(bg, np.ones((4, 4), np.float32))[:g.shape[0], :g.shape[1]]
-    return np.clip(g / np.maximum(bg, 1.0) * 255.0, 0, 255)
-
-
 def _box_space(syms):
     """The page's staff space suggested by the detector's wide measure boxes."""
     hs = []
@@ -148,15 +135,12 @@ def _fit_staffs(lines, sp_est, braces, page_h):
             if max(xs0) - min(xs0) > 6.0 * sp or max(xs1) - min(xs1) > 6.0 * sp:
                 continue
             # least-squares fit of the matched row centres to the five-line grid
-            if len(matched) >= 2:
-                ks = np.array([k for k, _ in matched], float)
-                yy = np.array([ys[i] for _, i in matched], float)
-                b, a = np.polyfit(ks, yy, 1)
-                if not (0.82 * sp <= b <= 1.2 * sp):
-                    continue
-                top_fit, sp_fit = float(a), float(b)
-            else:
-                top_fit, sp_fit = float(top), float(sp)
+            ks = np.array([k for k, _ in matched], float)
+            yy = np.array([ys[i] for _, i in matched], float)
+            b, a = np.polyfit(ks, yy, 1)
+            if not (0.82 * sp <= b <= 1.2 * sp):
+                continue
+            top_fit, sp_fit = float(a), float(b)
             bottom_fit = top_fit + 4.0 * sp_fit
             if top_fit < -2.0 or bottom_fit > page_h + 2.0:
                 continue
@@ -187,7 +171,6 @@ def _fit_staffs(lines, sp_est, braces, page_h):
 def _support(syms, top, bottom, x0, x1, sp):
     """Whether a band that looks like a staff actually holds a staff-like symbol."""
     fams = {"note", "rest", "mRest", "multiRest", "mRpt", "multiRpt", "clef"}
-    count = 0
     for s in syms:
         if s.p < 0.3:
             continue
@@ -196,9 +179,7 @@ def _support(syms, top, bottom, x0, x1, sp):
         if not (top - 0.5 * sp <= s.cy <= bottom + 0.5 * sp):
             continue
         if s.fam in fams or s.fam == "measure":
-            count += 1
-            if count >= 1:
-                return True
+            return True
     return False
 
 
@@ -224,68 +205,6 @@ def _select_staves(cands, page_h):
     return sorted(accepted, key=lambda c: c["top"])
 
 
-def _complete_braced_staves(front_mod, staves, syms, sp_est, page_h, page_w):
-    """Restore the other staff of a braced pair when the line finder missed one."""
-    braces = [s for s in syms if s.cls == "grpSym_brace" and s.p >= BRACE_MIN_P and s.fam == "grpSym"]
-    if not braces or not staves:
-        return staves
-    heights = sorted(0.5 * (st["bottom"] - st["top"]) for st in staves)
-    staff_h = 2.0 * heights[len(heights) // 2]
-    out = list(staves)
-    for b in braces:
-        x0, y0, x1, y1 = (float(v) for v in b.box)
-        if y1 - y0 < 1.45 * staff_h:
-            continue
-        inside = [st for st in out if st["top"] < y1 and st["bottom"] > y0]
-        if len(inside) >= 2:
-            continue
-        if len(inside) == 1:
-            st = inside[0]
-            sp = st["sp"]
-            near_top = abs(st["top"] - y0) <= 1.2 * sp
-            near_bot = abs(st["bottom"] - y1) <= 1.2 * sp
-            if near_top and not near_bot:
-                top, bottom = y1 - staff_h, y1
-            elif near_bot and not near_top:
-                top, bottom = y0, y0 + staff_h
-            elif near_top and near_bot:
-                continue
-            else:
-                continue
-            sx0, sx1 = st["x0"], st["x1"]
-        elif not inside:
-            # a brace with no staff at all: infer a pair from its extent if both hold symbols
-            if y1 - y0 < 1.9 * staff_h:
-                continue
-            sx0, sx1 = max(0.0, x0), min(float(page_w), x1 + 30.0 * (sp_est or 8.0))
-            # extend x extent over symbols/measure boxes in the system band
-            band = [s for s in syms if s.p >= 0.3 and y0 - sp_est <= s.cy <= y1 + sp_est]
-            if band:
-                sx0 = min(sx0, min(s.box[0] for s in band))
-                sx1 = max(sx1, max(s.box[2] for s in band))
-            for pt, pb in ((y0, y0 + staff_h), (y1 - staff_h, y1)):
-                if pt < 0 or pb > page_h:
-                    continue
-                if any(pt < o["bottom"] and o["top"] < pb for o in out):
-                    continue
-                if not _support(syms, pt, pb, sx0, sx1, sp_est or 8.0):
-                    continue
-                out.append({"top": pt, "bottom": pb, "sp": sp_est or 8.0,
-                            "x0": sx0, "x1": sx1, "matched": 0, "score": 0.0, "sum_score": 0.0})
-            continue
-        if top < 0 or bottom > page_h:
-            continue
-        if any(top < o["bottom"] and o["top"] < bottom for o in out):
-            continue
-        if any(max(top - o["bottom"], o["top"] - bottom) < 1.5 * sp_est for o in out):
-            continue
-        if not _support(syms, top, bottom, sx0, sx1, sp_est or 8.0):
-            continue
-        out.append({"top": top, "bottom": bottom, "sp": sp_est or 8.0,
-                    "x0": sx0, "x1": sx1, "matched": 0, "score": 0.0, "sum_score": 0.0})
-    return sorted(out, key=lambda c: c["top"])
-
-
 def ink_staves_v2(front_mod, gray, syms):
     """Staves for the ink path, using partial-line fitting and brace completion.
 
@@ -297,7 +216,7 @@ def ink_staves_v2(front_mod, gray, syms):
     sp_est = _box_space(syms)
     if not sp_est:
         return None
-    flat = _flat_levels(gray)
+    flat = front_mod.clean_page(gray)
     lines = _line_rows(flat, sp_est)
     if len(lines) < 3:
         return None
@@ -307,8 +226,6 @@ def ink_staves_v2(front_mod, gray, syms):
     if not cands:
         return None
     selected = _select_staves(cands, gray.shape[0])
-    selected = _complete_braced_staves(front_mod, selected, syms, sp_est,
-                                       gray.shape[0], gray.shape[1])
     if not selected:
         return None
     staves = []
@@ -317,6 +234,7 @@ def ink_staves_v2(front_mod, gray, syms):
                                 y1=float(st["bottom"]), x0=float(st["x0"]), x1=float(st["x1"]))
         staff._v2_score = float(st.get("score", 0.0))
         staves.append(staff)
+    staves = complete_braced_v2(front_mod, staves, syms, page_h=gray.shape[0])
     # claim measure boxes as bars
     for s in syms:
         if s.fam != "measure" or s.p < front_mod.MEASURE_LOW_P:
@@ -375,26 +293,34 @@ def _musical_symbols(st, syms):
 
 
 def clean_staves_v2(front_mod, staves, syms, page_h=None):
-    """Drop phantom staffs (beam stacks, ledger lines) and complete braced pairs."""
+    """Drop phantom fitted staves (beam stacks, ledger lines) and complete braced pairs.
+
+    Staves without a ``_v2_score`` (legacy ``_ink_staves_from`` / ``restore_dropped_staves``)
+    are kept as-is, so silent restored staves survive part_plan_v2.
+    """
     if not staves:
         return staves
     info = []
     for st in staves:
         sm = _strong_measure(st, syms)
         ms = _musical_symbols(st, syms)
-        info.append((st, sm, ms, getattr(st, "_v2_score", 0.0)))
-    # a staff with no musical symbol and no confident measure box is a beam/annotation artifact
-    kept = [t for t in info if t[1] > 0 or t[2] > 0 or t[3] >= 4.0]
+        info.append((st, sm, ms, getattr(st, "_v2_score", None)))
+    # a fitted staff with no musical symbol and no confident measure box is a beam/annotation artifact;
+    # legacy/restored staves (no _v2_score) are always preserved
+    kept = [t for t in info if t[3] is None or t[1] > 0 or t[2] > 0 or t[3] >= 4.0]
     if not kept:
         kept = info
     out = [t[0] for t in kept]
-    # a staff with no confident measure box sitting almost on top of a supported staff is ledger/beam noise
+    # a fitted staff with no confident measure box sitting almost on top of a supported staff is noise
     drop = set()
     for i, (a, sma, msa, sca) in enumerate(kept):
-        if sma > 0 or sca >= 4.0:
+        if sca is None or sma > 0 or sca >= 4.0:
             continue
         for j, (b, smb, msb, scb) in enumerate(kept):
-            if i == j or (smb == 0 and scb < 4.0):
+            if i == j:
+                continue
+            supported = smb > 0 or (scb is not None and scb >= 4.0)
+            if not supported:
                 continue
             sp = 0.5 * (a.sp + b.sp)
             if a.y1 <= b.y0:
@@ -421,7 +347,7 @@ def complete_braced_v2(front_mod, staves, syms, page_h=None):
     staff_h = heights[len(heights) // 2]
     out = list(staves)
     for b in braces:
-        x0, y0, x1, y1 = (float(v) for v in b.box)
+        _, y0, _, y1 = (float(v) for v in b.box)
         if y1 - y0 < 1.3 * staff_h:
             continue
         inside = [st for st in out if st.y0 < y1 and st.y1 > y0]
@@ -441,20 +367,18 @@ def complete_braced_v2(front_mod, staves, syms, page_h=None):
             continue
         if any(top < o.y1 and o.y0 < bottom for o in out):
             continue
-        asp = 0.5 * (sp + st.sp)
-        if any(max(top - o.y1, o.y0 - bottom, 0.0) < 1.3 * asp and
+        if any(max(top - o.y1, o.y0 - bottom, 0.0) < 1.3 * sp and
                not (top < o.y1 and o.y0 < bottom) for o in out):
             continue
         if not _support(syms, top, bottom, float(st.x0), float(st.x1), sp):
             continue
-        new = front_mod.Staff(bars=[], sp=sp, y0=top, y1=bottom, x0=float(st.x0), x1=float(st.x1))
-        out.append(new)
+        out.append(front_mod.Staff(bars=[], sp=sp, y0=top, y1=bottom, x0=float(st.x0), x1=float(st.x1)))
     out.sort(key=lambda s: s.mid)
     return out
 
 
 def structural_defects(staves, syms):
-    """Count structural faults: braces not spanning a pair, near-touching phantom staffs."""
+    """Count structural faults: braces spanning fewer than two staves, near-touching phantom staves."""
     if not staves:
         return 1000
     faults = 0.0
@@ -463,7 +387,8 @@ def structural_defects(staves, syms):
             continue
         y0, y1 = float(b.box[1]), float(b.box[3])
         count = sum(1 for st in staves if st.y0 < y1 and st.y1 > y0)
-        faults += abs(count - 2)
+        if count < 2:
+            faults += 2 - count
     for i, a in enumerate(staves):
         for b in staves[i + 1:]:
             sp = 0.5 * (a.sp + b.sp)
@@ -500,19 +425,25 @@ def choose_staves_v2(front_mod, old, robust, syms, page_h=None, box=None):
 
 
 def select_ink_staves(front_mod, old, syms, gray, box=None):
-    """Run the fitted v2 staff finder only when the legacy result is structurally faulty."""
+    """Run the fitted v2 staff finder only when the legacy result is structurally faulty.
+
+    ``box`` may be a callable producing the measure-box staves lazily, so a clean page never
+    pays for the O(M^2) box-row clustering.
+    """
     page_h = gray.shape[0] if gray is not None and len(gray.shape) == 2 else None
+    box_val = None
     if old:
         base = clean_staves_v2(front_mod, old, syms, page_h=page_h)
         if structural_defects(base, syms) == 0:
             return base
-    elif box:
-        if structural_defects(box, syms) == 0:
+    else:
+        if box is None:
             return None
-    elif old is None and box is None:
-        return None
+        box_val = box() if callable(box) else box
+        if structural_defects(box_val, syms) == 0:
+            return None
     robust = ink_staves_v2(front_mod, gray, syms)
-    return choose_staves_v2(front_mod, old, robust, syms, page_h=page_h, box=box)
+    return choose_staves_v2(front_mod, old, robust, syms, page_h=page_h, box=box_val)
 
 
 # ------------------------------------------------------------------------- grouping / alignment
@@ -532,43 +463,52 @@ def symbol_positions(L, sy, box, margin_sp=0.25):
     return out
 
 
-def _best_adjacent_pair(L, sy, box, positions):
+def _best_braced_group(L, sy, box, positions):
+    """The longest contiguous run of covered staff positions (best body overlap breaks ties)."""
+    runs = []
+    run = [positions[0]]
+    for p in positions[1:]:
+        if p == run[-1] + 1:
+            run.append(p)
+        else:
+            runs.append(run)
+            run = [p]
+    runs.append(run)
     best = None
-    for a, b in zip(positions, positions[1:]):
-        if b != a + 1:
+    for group in runs:
+        if len(group) < 2:
             continue
-        sa, sb = L.staves[sy.staves[a]], L.staves[sy.staves[b]]
-        ov = (_overlap(sa.y0, sa.y1, box[1], box[3]) +
-              _overlap(sb.y0, sb.y1, box[1], box[3]))
-        if best is None or ov > best[0]:
-            best = (ov, a, b)
-    return None if best is None else (best[1], best[2])
+        ov = sum(_overlap(L.staves[sy.staves[i]].y0, L.staves[sy.staves[i]].y1, box[1], box[3])
+                 for i in group)
+        if best is None or (len(group), ov) > best[0]:
+            best = ((len(group), ov), group)
+    return None if best is None else best[1]
 
 
-def braced_pairs(L, sy, braces, real_p=None):
-    """Disjoint adjacent staff pairs spanned by real brace symbols in one system."""
+def braced_groups(L, sy, braces, real_p=None):
+    """Disjoint consecutive staff-position groups spanned by real braces in one system."""
     entries = []
     for order, s in enumerate(braces):
         pos = symbol_positions(L, sy, s.box)
         if len(pos) < 2:
             continue
-        pair = _best_adjacent_pair(L, sy, s.box, pos)
-        if pair is None:
+        group = _best_braced_group(L, sy, s.box, pos)
+        if group is None:
             continue
         p = float(real_p(s)) if real_p is not None else float(getattr(s, "p", 0.0))
-        entries.append((p, order, pair))
+        entries.append((p, order, group))
     entries.sort(key=lambda e: (-e[0], e[1]))
     taken, out = set(), []
-    for _, _, (i, j) in entries:
-        if i in taken or j in taken:
+    for _, _, group in entries:
+        if any(i in taken for i in group):
             continue
-        taken.update((i, j))
-        out.append((i, j))
+        taken.update(group)
+        out.append(list(group))
     return out
 
 
 def plan_groups_v2(rd):
-    """Part groups on the fullest system: lists of staff positions (braced pair or singleton)."""
+    """Part groups on the fullest system: lists of staff positions (braced group or singleton)."""
     from ..write import _cls, _real
 
     L = rd.layout
@@ -581,13 +521,14 @@ def plan_groups_v2(rd):
     def rp(s):
         return rd.tok.get(s.i, {}).get("real", {}).get("p", 0.0)
 
-    pairs = braced_pairs(L, tmpl, braces, real_p=rp)
+    spanned = braced_groups(L, tmpl, braces, real_p=rp)
     taken = [False] * K
     groups = []
-    for i, j in pairs:
-        if 0 <= i and j < K and not taken[i] and not taken[j]:
-            taken[i] = taken[j] = True
-            groups.append([i, j])
+    for group in spanned:
+        if all(0 <= i < K and not taken[i] for i in group):
+            for i in group:
+                taken[i] = True
+            groups.append(group)
     for p in range(K):
         if not taken[p]:
             groups.append([p])
@@ -616,15 +557,20 @@ def part_groups_v2(rd, plans):
     return out
 
 
+def braced_groups_in_system(L, sy, braces, real_p=None):
+    """Disjoint consecutive staff-position groups spanned by braces in ``sy``."""
+    return braced_groups(L, sy, braces, real_p=real_p)
+
+
 def braced_pairs_in_system(L, sy, braces, real_p=None):
-    """First positions i of adjacent staff pairs (i, i + 1) a brace spans in ``sy``."""
-    return {i for i, _ in braced_pairs(L, sy, braces, real_p=real_p)}
+    """First positions i of every adjacent staff pair (i, i + 1) a brace spans in ``sy``."""
+    return {p for group in braced_groups(L, sy, braces, real_p=real_p) for p in group[:-1]}
 
 
 # ------------------------------------------------------------------------- brace recovery v2
 
 def _barline_bridges(mask, st0, st1, syms, sp):
-    """True when interior barlines of ``st0``/``st1`` show vertical ink across their gap."""
+    """True when interior or final barlines show vertical ink across the inter-staff gap."""
     gap_top = int(round(float(st0.y1)))
     gap_bot = int(round(float(st1.y0)))
     if gap_bot <= gap_top + 2:
@@ -634,22 +580,20 @@ def _barline_bridges(mask, st0, st1, syms, sp):
     if y1 <= y0:
         return False
     lo = max(float(st0.x0), float(st1.x0)) + 2.0 * sp
-    hi = min(float(st0.x1), float(st1.x1)) - 1.0 * sp
+    hi = min(float(st0.x1), float(st1.x1)) + 1.0 * sp
     if hi <= lo:
         return False
     xs = []
     for s in syms:
         fam = getattr(s, "fam", "")
-        if fam == "barLine":
-            x = 0.5 * (float(s.box[0]) + float(s.box[2]))
-        elif fam == "measure":
-            # either edge of a measure box may be a bar line
-            xs.extend([float(s.box[0]), float(s.box[2])])
+        box = getattr(s, "box", None)
+        if not isinstance(box, (list, tuple)) or len(box) != 4:
             continue
-        else:
-            continue
-        if lo <= x <= hi:
-            xs.append(x)
+        if fam == "barLine" or getattr(s, "cls", "") == "barLine":
+            xs.append(0.5 * (float(box[0]) + float(box[2])))
+        elif fam == "measure" or getattr(s, "cls", "") == "measure":
+            # either edge of a measure box may be a bar line (interior or final)
+            xs.extend([float(box[0]), float(box[2])])
     xs = sorted(x for x in xs if lo <= x <= hi)
     if not xs:
         return False
@@ -681,21 +625,25 @@ def _real_group_kind(rd, s):
     return c if c in ("grpSym_brace", "grpSym_bracket") else None
 
 
-def _first_clef(rd, st):
+def _first_clef(rd, st, inherited: str = "") -> str:
+    """The staff's opening clef, inherited across a continuation system with no printed clef."""
     bars = getattr(st, "bars", ()) or ()
     rec = rd.tok.get(bars[0]) if bars else None
     if isinstance(rec, dict) and isinstance(rec.get("clef"), dict):
-        return str(rec["clef"].get("v") or "")
-    return ""
+        c = rec["clef"].get("v")
+        if c:
+            return str(c)
+    return inherited
 
 
 def recover_missing_braces_v2(rd, image=None) -> int:
     """Synthesize missing grand-staff braces on 2-staff and 3+ staff systems.
 
-    A pair of adjacent keyboard-clef staves (G2/F4 family) whose interior bar-line ink
+    A pair of adjacent keyboard-clef staves (G-above-F) whose interior/final bar-line ink
     crosses the inter-staff gap is one keyboard part even inside a 3+ staff system (e.g. a
-    voice staff above a piano).  Existing real braces/brackets covering the pair are left
-    alone, so the hook is idempotent.
+    voice staff above a piano).  Clef state is carried into continuation systems whose first
+    bar prints no clef.  An existing real brace covering the pair blocks synthesis; a bracket
+    does not (a keyboard brace can still be missing inside a bracketed family).
     """
     lay = getattr(rd, "layout", None)
     tok = getattr(rd, "tok", None)
@@ -706,6 +654,7 @@ def recover_missing_braces_v2(rd, image=None) -> int:
     syms = list(getattr(lay, "syms", ()) or ())
     if not systems or not staves:
         return 0
+
     def clef_family(c):
         if not c:
             return ""
@@ -714,6 +663,7 @@ def recover_missing_braces_v2(rd, image=None) -> int:
         if c.startswith("F"):
             return "F"
         return ""
+
     try:
         gray = np.asarray(image.convert("L") if hasattr(image, "convert") else image)
         from .. import front
@@ -725,10 +675,20 @@ def recover_missing_braces_v2(rd, image=None) -> int:
     from .staves_grid import _SyntheticSymbol
 
     added = 0
+    last_clefs: dict[int, str] = {}
     for sy in systems:
-        if len(sy.staves) < 2:
-            continue
         local = list(sy.staves)
+        system_clefs: dict[int, str] = {}
+        for pos, k in enumerate(local):
+            if not (0 <= k < len(staves)):
+                system_clefs[pos] = ""
+                continue
+            c = _first_clef(rd, staves[k], last_clefs.get(pos, ""))
+            system_clefs[pos] = c
+            if c:
+                last_clefs[pos] = c
+        if len(local) < 2:
+            continue
         for j in range(len(local) - 1):
             k0, k1 = local[j], local[j + 1]
             if not (0 <= k0 < len(staves) and 0 <= k1 < len(staves)):
@@ -737,7 +697,7 @@ def recover_missing_braces_v2(rd, image=None) -> int:
             sp = max(1.0, 0.5 * (float(st0.sp) + float(st1.sp)))
             if float(st1.y0) - float(st0.y1) > 14.0 * sp:
                 continue
-            c0, c1 = _first_clef(rd, st0), _first_clef(rd, st1)
+            c0, c1 = system_clefs.get(j, ""), system_clefs.get(j + 1, "")
             # a grand staff is a treble-clef upper staff over a bass-clef lower staff;
             # two treble staves (e.g. two violins) are separate parts
             if not (clef_family(c0) == "G" and clef_family(c1) == "F"):
@@ -745,8 +705,7 @@ def recover_missing_braces_v2(rd, image=None) -> int:
             y0, y1 = min(float(st0.y0), float(st1.y0)), max(float(st0.y1), float(st1.y1))
             covered = False
             for s in syms:
-                kind = _real_group_kind(rd, s)
-                if kind not in ("grpSym_brace", "grpSym_bracket"):
+                if _real_group_kind(rd, s) != "grpSym_brace":
                     continue
                 box = s.box
                 if box[1] <= y0 + sp and box[3] >= y1 - sp and \
@@ -769,6 +728,7 @@ def recover_missing_braces_v2(rd, image=None) -> int:
                 box=(x0, y0, x1, y1), p=0.99,
             )
             lay.syms.append(brace)
+            syms.append(brace)
             tok[next_id] = synthetic_token("grpSym_brace")
             added += 1
     return added

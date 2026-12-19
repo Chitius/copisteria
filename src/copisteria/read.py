@@ -78,12 +78,12 @@ def _softmax(z):
 
 @torch.no_grad()
 def read(dets: list[dict], width: float, height: float, model: EvidenceNet, device="cpu",
-         attention: bool = True, image=None, cands=None, feats=None, cuts=None, drop_cuts=None) -> Reading:
+         attention: bool = True, image=None, cands=None, feats=None, cuts=None) -> Reading:
     """``cands`` / ``feats``: the detector's sub-threshold candidates and image features (Detector.run_array
     with ``cand_conf``), for a model trained with them."""
     if not model.feat_dim:
         cands = feats = None
-    L = front.build(dets, width, height, image=image, cands=cands, cuts=cuts, drop_cuts=drop_cuts)
+    L = front.build(dets, width, height, image=image, cands=cands, cuts=cuts)
     a = features.page_arrays(L, feats)
     keys = TOKEN_KEYS + (("feat", "cand") if feats is not None else ())
     n_sys = len(L.systems)

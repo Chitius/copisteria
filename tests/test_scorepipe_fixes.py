@@ -47,6 +47,10 @@ def _make_sym(
     )
 
 
+def _real_tok(cls):
+    return {"real": {"p": 1.0}, "cls": {"v": cls}}
+
+
 def _draw_beam_and_stems(
     width: int,
     height: int,
@@ -583,10 +587,11 @@ def _simple_bar_reading(*, image=None, brace=False):
     real = {"p": 1.0, "det": 1.0, "ev": 0.0}
     tok = {}
     clefs = ("G2", "F4") if brace else ("G2", "G2")
-    for pos, s in enumerate(L.syms):
+    for s in L.syms:
+        staff_pos = next((k for k, st in enumerate(L.staves) if s.i in st.bars), 0)
         tok[s.i] = {
             "real": real, "cls": {"v": "measure"}, "key": {"v": 0},
-            "time": {"v": "4/4"}, "clef": {"v": clefs[pos % 2]},
+            "time": {"v": "4/4"}, "clef": {"v": clefs[staff_pos % 2]},
         }
     return Reading(layout=L, tok=tok)
 
@@ -737,8 +742,7 @@ def test_barline_revision_v2_missed_cut_recovery_and_front_apply(monkeypatch):
             s.box = (180.0, 60.0, 190.0, 70.0)
     gray = np.full((160, 320), 255, dtype=np.uint8)
     gray[50:90, 159:162] = 0
-    cuts, drops = revise.revised_bar_lines(rd, gray)
-    assert drops == {}
+    cuts = revise.revised_bar_lines(rd, gray)
     assert list(cuts) == [0] and len(cuts[0]) == 1
     assert abs(cuts[0][0] - 160.0) <= 2.0
 
@@ -756,49 +760,43 @@ def test_barline_revision_v2_missed_cut_recovery_and_front_apply(monkeypatch):
     sy = SimpleNamespace(staves=[0], columns=[[0]])
     mask = np.zeros((160, 320), dtype=bool)
     monkeypatch.setattr(front, "_FORCED", {0: list(cuts[0])})
-    monkeypatch.setattr(front, "_DROPPED", {})
     front._segment(syms, staves, sy, mask)
     assert len(staves[0].bars) == 2
     assert abs(syms[staves[0].bars[0]].box[2] - cuts[0][0]) <= 2.0
 
 
-def test_barline_revision_v2_spurious_cut_merge_and_flag_gate(monkeypatch):
+def test_box_path_missed_cut_split_layout_ink_false(monkeypatch):
     from fractions import Fraction
     from types import SimpleNamespace
 
-    # two underfull 4/4 bars (2 + 2 quarters) with a shared cut lacking detector/ink support
-    rd = _barline_reading([(20, 50, 150, 90), (150, 50, 280, 90)], [(0, 80), (1, 210)], durations=[Fraction(2)] * 2)
+    # Layout.ink=False (box path): the readings still recover a missed cut from a full-height stroke
+    note_xs = [(0, 30), (0, 70), (0, 110), (0, 150), (0, 190), (0, 230), (0, 260), (0, 280)]
+    rd = _barline_reading([(20, 50, 290, 90)], note_xs, durations=[Fraction(1)] * 8, ink=False)
+    for s in rd.layout.syms:
+        if s.fam == "note" and s.cx == 150:
+            s.box = (130.0, 60.0, 140.0, 70.0)
+        elif s.fam == "note" and s.cx == 190:
+            s.box = (180.0, 60.0, 190.0, 70.0)
     gray = np.full((160, 320), 255, dtype=np.uint8)
-    cuts, drops = revise.revised_bar_lines(rd, gray)
-    assert cuts == {}
-    assert list(drops) == [0] and len(drops[0]) == 1
-    assert abs(drops[0][0] - 150.0) <= 1.0
+    gray[50:90, 159:162] = 0
+    cuts = revise.revised_bar_lines(rd, gray)
+    assert list(cuts) == [0] and len(cuts[0]) == 1
+    assert abs(cuts[0][0] - 160.0) <= 2.0
 
-    # front drop_cuts merges the two bars only when the flag is on
-    def fixture():
-        m0 = _make_sym(0, "measure", "measure", [20, 50, 280, 90]); m0.p = 0.6
-        line = _make_sym(1, "barLine_single", "barLine", [148, 50, 152, 90], staff=0, bar=0); line.p = 0.9
-        na = _make_sym(2, "note_quarter", "note", [90, 60, 100, 70], staff=0, bar=0); na.p = 0.9
-        nb = _make_sym(3, "note_quarter", "note", [210, 60, 220, 70], staff=0, bar=0); nb.p = 0.9
-        st = [SimpleNamespace(bars=[0], sp=10.0, y0=50.0, y1=90.0, x0=20.0, x1=280.0,
+    # front box path (_reconcile): splitting keeps the original measure symbol as the left bar
+    measure = _make_sym(0, "measure", "measure", [20, 50, 290, 90])
+    measure.p = 0.6
+    staves = [SimpleNamespace(bars=[0], sp=10.0, y0=50.0, y1=90.0, x0=20.0, x1=290.0,
                               system=0, pos=0, mid=70.0, line_x0=None)]
-        return [m0, line, na, nb], st, SimpleNamespace(staves=[0], columns=[[0]])
-
-    mask = np.zeros((160, 320), dtype=bool)
-    syms, staves, sy = fixture()
-    monkeypatch.setitem(FIX_FLAGS, "barline_revision_v2", True)
-    monkeypatch.setattr(front, "_FORCED", {})
-    monkeypatch.setattr(front, "_DROPPED", {0: [150.0]})
-    front._segment(syms, staves, sy, mask)
-    assert len(staves[0].bars) == 1
-    assert staves[0].bars == [0] or syms[staves[0].bars[0]].box[2] >= 280
-
-    syms, staves, sy = fixture()
-    monkeypatch.setitem(FIX_FLAGS, "barline_revision_v2", False)
-    monkeypatch.setattr(front, "_FORCED", {})
-    monkeypatch.setattr(front, "_DROPPED", {0: [150.0]})
-    front._segment(syms, staves, sy, mask)
-    assert len(staves[0].bars) == 2       # flag off ignores drop_cuts
+    sy = SimpleNamespace(staves=[0], columns=[[0]])
+    syms = [measure]
+    monkeypatch.setattr(front, "_FORCED", {0: list(cuts[0])})
+    front._reconcile(syms, staves, sy, ref=0)
+    assert len(staves[0].bars) == 2
+    assert staves[0].bars[0] == 0                    # original symbol kept, not orphaned
+    assert syms[staves[0].bars[0]].box[2] == syms[staves[0].bars[1]].box[0]
+    assert abs(syms[staves[0].bars[0]].box[2] - cuts[0][0]) <= 2.0
+    assert set(staves[0].bars) == {s.i for s in syms if s.fam == "measure"}
 
 
 def test_read_revised_v2_flag_fallback_routes_to_old_revision(monkeypatch):
@@ -811,7 +809,7 @@ def test_read_revised_v2_flag_fallback_routes_to_old_revision(monkeypatch):
 
     monkeypatch.setattr(read, "read", fake_read)
     monkeypatch.setattr(revise, "missed_bar_lines", lambda _rd, _image: {0: [123.0]})
-    monkeypatch.setattr(revise, "revised_bar_lines", lambda _rd, _image: ({0: [45.0]}, {0: [67.0]}))
+    monkeypatch.setattr(revise, "revised_bar_lines", lambda _rd, _image: {0: [45.0]})
     monkeypatch.delenv("COPISTERIA_DISABLE_FORK_FIXES", raising=False)
 
     monkeypatch.setitem(FIX_FLAGS, "barline_revision_v2", False)
@@ -820,11 +818,152 @@ def test_read_revised_v2_flag_fallback_routes_to_old_revision(monkeypatch):
     assert calls[0].get("cuts") is None
     assert len(calls) == 2
     assert calls[1]["cuts"] == {0: [123.0]}
-    assert "drop_cuts" not in calls[1] or not calls[1].get("drop_cuts")
 
     monkeypatch.setitem(FIX_FLAGS, "barline_revision_v2", True)
     calls.clear()
     assert revise.read_revised([], 300, 300, model=None, image=None) is rd
     assert len(calls) == 2
     assert calls[1]["cuts"] == {0: [45.0]}
-    assert calls[1]["drop_cuts"] == {0: [67.0]}
+
+
+def test_system_right_ignores_interior_cut_and_bounds_margin_marks():
+    st = SimpleNamespace(y0=50.0, y1=90.0, sp=10.0)
+    S = [st]
+    syms = [
+        _make_sym(0, "barLine_single", "barLine", [145, 50, 155, 90]),   # interior cut x=150
+        _make_sym(1, "note_quarter", "note", [360, 60, 380, 70]),       # music just past a truncated right
+        _make_sym(2, "barLine_single", "barLine", [430, 50, 436, 90]),   # stray right-margin mark x=433
+        _make_sym(3, "note_quarter", "note", [440, 60, 450, 70]),       # stray margin music
+    ]
+    for s in syms:
+        s.p = 0.9
+    right = 300.0
+    sp = 10.0
+    # a normal interior forced cut does not extend the right end to the stray margin mark
+    assert front._system_right(syms, S, right, [150.0], sp) == right
+    # a forced cut beyond a truncated right end extends to it and nearby music, but not to the stray mark
+    ext = front._system_right(syms, S, right, [340.0], sp)
+    assert ext >= 340.0
+    assert ext >= 380.5
+    assert ext < 430.0
+
+
+def test_rhythm_anchors_exclude_whole_rests_whole_notes_and_chord_members():
+    from copisteria.front import Sym
+
+    syms = []
+    tok = {}
+
+    def add(cls, bar, x, *, chord=0.0, voice=1):
+        s = Sym(i=len(syms), cls=cls, post={}, p=1.0, n=1, box=(x - 5, 60, x + 5, 70),
+                staff=0, bar=bar)
+        syms.append(s)
+        tok[s.i] = {
+            "real": {"p": 1.0}, "cls": {"v": cls}, "onset": 0.0, "onset_p": 0.99,
+            "voice": {"v": voice}, "chord": chord, "grace": {"v": "none"},
+        }
+        return s
+
+    quarter = add("note_quarter", 0, 30)
+    add("note_whole", 0, 60)
+    add("rest_whole", 0, 90)
+    add("rest_quarter", 1, 120)
+    add("note_quarter", 1, 150, chord=1.0)
+    eighth = add("note_eighth", 1, 180)
+    layout = SimpleNamespace(syms=syms,
+                             systems=[SimpleNamespace(staves=[0], columns=[[0, 1]])])
+    rd = Reading(layout=layout, tok=tok)
+    anchors = write._rhythm_anchors(rd)
+    got = sorted((col, entry[5]) for (_, col), entries in anchors.items()
+                 for entry in entries)
+    assert got == [(0, quarter.i), (1, eighth.i)]
+
+
+def test_combined_v3_features_and_global_disable(monkeypatch):
+    from fractions import Fraction
+    from copisteria import links
+    from copisteria.scorepipe_fixes import FIX_FLAGS
+    from .test_front_write import det, staff_row, _tokens, _dist, _uncertain_syncopated_dist
+
+    monkeypatch.delenv("COPISTERIA_DISABLE_FORK_FIXES", raising=False)
+    monkeypatch.setitem(FIX_FLAGS, "part_plan_v2", True)
+    monkeypatch.setitem(FIX_FLAGS, "barline_revision_v2", True)
+    monkeypatch.setitem(FIX_FLAGS, "joint_rhythm_dp", True)
+    assert enabled("part_plan_v2") and enabled("barline_revision_v2") and enabled("joint_rhythm_dp")
+
+    # 1. part_plan_v2: a 3-staff organ brace forms one 3-staff part
+    staves = [SimpleNamespace(bars=[], sp=10.0, y0=y, y1=y + 40, x0=20.0, x1=380.0, mid=y + 20)
+              for y in (0, 100, 200)]
+    brace = _make_sym(0, "grpSym_brace", "grpSym", [10, 0, 18, 240])
+    plan_layout = SimpleNamespace(syms=[brace], staves=staves,
+                                  systems=[SimpleNamespace(staves=[0, 1, 2], columns=[[0], [0], [0]])])
+    plan_rd = SimpleNamespace(layout=plan_layout, tok={0: _real_tok("grpSym_brace")})
+    assert write._plan_parts(plan_rd) == [write.PartPlan(staves=[0, 1, 2])]
+
+    # 2. barline_revision_v2: box-path (Layout.ink=False) missed-cut recovery is routed and applied
+    note_xs = [(0, 30), (0, 70), (0, 110), (0, 150), (0, 190), (0, 230), (0, 260), (0, 280)]
+    line_rd = _barline_reading([(20, 50, 290, 90)], note_xs,
+                               durations=[Fraction(1)] * 8, ink=False)
+    for s in line_rd.layout.syms:
+        if s.fam == "note" and s.cx == 150:
+            s.box = (130.0, 60.0, 140.0, 70.0)
+        elif s.fam == "note" and s.cx == 190:
+            s.box = (180.0, 60.0, 190.0, 70.0)
+    gray = np.full((160, 320), 255, dtype=np.uint8)
+    gray[50:90, 159:162] = 0
+    calls = []
+
+    def fake_read(*args, **kwargs):
+        calls.append(kwargs)
+        return line_rd
+
+    monkeypatch.setattr(read, "read", fake_read)
+    monkeypatch.setattr(revise, "_apply_fork_reading_fixes", lambda rd, image: rd)
+    assert revise.read_revised([], 320, 160, model=None, image=gray) is line_rd
+    assert len(calls) == 2 and calls[1]["cuts"] and not calls[0].get("cuts")
+
+    # 3. joint_rhythm_dp: cross-staff anchor aligns an uncertain syncopated onset
+    monkeypatch.setattr(links, "load", lambda: None)
+    dets = staff_row(100, [0, 150, 300]) + staff_row(180, [0, 150, 300]) + [
+        det("note_quarter", (25, 115, 35, 125), staff_position=0),
+        det("note_eighth", (95, 115, 105, 125), staff_position=0),
+        det("note_eighth", (25, 195, 35, 205), staff_position=0),
+        det("note_eighth", (95, 195, 105, 205), staff_position=0),
+    ]
+    L = front.build(dets, 300, 300)
+    tok = _tokens(L)
+    notes = sorted((s for s in L.syms if s.fam == "note"), key=lambda s: (s.staff, s.cx))
+    specs = [
+        (notes[0], "note_quarter", 0.0, 0.99, _dist(0.0)),
+        (notes[1], "note_eighth", 1.0, 0.99, _dist(1.0)),
+        (notes[2], "note_eighth", 0.0, 0.99, _dist(0.0)),
+        (notes[3], "note_eighth", 0.75, 0.25, _uncertain_syncopated_dist()),
+    ]
+    for s, cls, onset, p, dist in specs:
+        tok[s.i].update({
+            "cls": {"v": cls}, "onset": onset, "onset_p": p,
+            "onset_beat_p": dist["beat"], "onset_frac_p": dist["frac"], "tup_p": dist["tup"],
+        })
+    rhythm_rd = Reading(layout=L, tok=tok)
+
+    def forward_quarters(xml):
+        import xml.etree.ElementTree as ET
+
+        root = ET.fromstring(xml.split("\n", 2)[2])
+        part = root.findall("part")[1]
+        div = int(part.findtext("measure/attributes/divisions"))
+        fw = part.find("measure/forward")
+        return Fraction(int(fw.findtext("duration")), div)
+
+    assert forward_quarters(write.write(rhythm_rd)) == Fraction(1, 2)
+
+    # global kill switch disables all three features together
+    monkeypatch.setenv("COPISTERIA_DISABLE_FORK_FIXES", "1")
+    assert not enabled("part_plan_v2")
+    assert not enabled("barline_revision_v2")
+    assert not enabled("joint_rhythm_dp")
+    assert write._plan_parts(plan_rd) == [write.PartPlan([0]), write.PartPlan([1]), write.PartPlan([2])]
+    calls.clear()
+    assert revise.read_revised([], 320, 160, model=None, image=gray) is line_rd
+    assert len(calls) == 1 and not calls[0].get("cuts")
+    assert forward_quarters(write.write(rhythm_rd)) == Fraction(1, 4)
