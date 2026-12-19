@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from fractions import Fraction
 from types import SimpleNamespace
 
 import numpy as np
@@ -96,6 +97,7 @@ def test_fork_features_lists_all_wired_groups():
         "shared_noteheads",
         "measure_neighbor_peaks",
         "part_plan_v2",
+        "barline_revision_v2",
     })
     assert {k for k, v in FIX_FLAGS.items() if v} <= FORK_FEATURES
     assert not any(FIX_FLAGS[k] for k in ("inside_staff_positions", "fast_runs", "triplets"))
@@ -688,3 +690,140 @@ def test_measure_neighbor_peaks_recovers_suppressed_neighbor(monkeypatch):
     dets_off = model.decode_out(out, thresh=0.05)
     assert dets_off[0]["cls"].tolist() == [0]
     monkeypatch.delenv("COPISTERIA_DISABLE_FORK_FIXES")
+
+
+def _barline_reading(boxes, note_xs, durations=(), *, time="4/4", ink=True):
+    """A minimal single-staff reading for bar-line revision tests."""
+    from types import SimpleNamespace
+    from copisteria.front import Layout, Staff, System, Sym
+
+    syms = []
+    tok = {}
+    for b_i, box in enumerate(boxes):
+        s = Sym(i=len(syms), cls="measure", post={}, p=0.6, n=1, box=box, staff=0, bar=b_i)
+        syms.append(s)
+        tok[s.i] = {"real": {"p": 1.0}, "cls": {"v": "measure"}, "time": {"v": time}}
+    # one voice of notes in each bar: (bar index, x) -> duration
+    for n_i, (bar, x) in enumerate(note_xs):
+        d = durations[n_i] if n_i < len(durations) else Fraction(1)
+        cls = {Fraction(4): "note_whole", Fraction(2): "note_half", Fraction(1): "note_quarter",
+               Fraction(1, 2): "note_eighth"}.get(d, "note_quarter")
+        s = Sym(i=len(syms), cls=cls, post={}, p=1.0, n=1, box=(x - 5, 60, x + 5, 70), staff=0, bar=bar)
+        syms.append(s)
+        tok[s.i] = {"real": {"p": 1.0}, "cls": {"v": cls}, "dots": {"v": 0}, "tup": {"v": "none"},
+                    "voice": {"v": 1}, "onset": 0.0, "chord": 0.0, "grace": {"v": "none"}}
+    staff = Staff(bars=[0] if boxes else [], sp=10.0, y0=50.0, y1=90.0, x0=boxes[0][0] if boxes else 0.0,
+                  x1=boxes[-1][2] if boxes else 0.0)
+    if len(boxes) > 1:
+        staff.bars = list(range(len(boxes)))
+    layout = Layout(syms=syms, staves=[staff], systems=[System(staves=[0], columns=[staff.bars])],
+                    sp=10.0, width=300.0, height=160.0, ink=ink)
+    return Reading(layout=layout, tok=tok)
+
+
+def test_barline_revision_v2_missed_cut_recovery_and_front_apply(monkeypatch):
+    from fractions import Fraction
+    from types import SimpleNamespace
+
+    # one overfull 4/4 bar (8 quarters) with a full-height ink stroke at x=160 clear of every note head
+    note_xs = [(0, 30), (0, 70), (0, 110), (0, 150), (0, 190), (0, 230), (0, 260), (0, 280)]
+    rd = _barline_reading([(20, 50, 290, 90)], note_xs, durations=[Fraction(1)] * 8)
+    # move note heads clear of the stroke column: use narrow heads away from x=160
+    for s in rd.layout.syms:
+        if s.fam == "note" and s.cx == 150:
+            s.box = (130.0, 60.0, 140.0, 70.0)
+        elif s.fam == "note" and s.cx == 190:
+            s.box = (180.0, 60.0, 190.0, 70.0)
+    gray = np.full((160, 320), 255, dtype=np.uint8)
+    gray[50:90, 159:162] = 0
+    cuts, drops = revise.revised_bar_lines(rd, gray)
+    assert drops == {}
+    assert list(cuts) == [0] and len(cuts[0]) == 1
+    assert abs(cuts[0][0] - 160.0) <= 2.0
+
+    # front applies the forced cut on the ink path (single staff, with music on both sides)
+    monkeypatch.setitem(FIX_FLAGS, "barline_revision_v2", True)
+    measure = _make_sym(0, "measure", "measure", [20, 50, 290, 90])
+    measure.p = 0.6
+    note_a = _make_sym(1, "note_quarter", "note", [90, 60, 100, 70], staff=0, bar=0)
+    note_a.p = 0.9
+    note_b = _make_sym(2, "note_quarter", "note", [210, 60, 220, 70], staff=0, bar=0)
+    note_b.p = 0.9
+    syms = [measure, note_a, note_b]
+    staves = [SimpleNamespace(bars=[0], sp=10.0, y0=50.0, y1=90.0, x0=20.0, x1=290.0,
+                              system=0, pos=0, mid=70.0, line_x0=None)]
+    sy = SimpleNamespace(staves=[0], columns=[[0]])
+    mask = np.zeros((160, 320), dtype=bool)
+    monkeypatch.setattr(front, "_FORCED", {0: list(cuts[0])})
+    monkeypatch.setattr(front, "_DROPPED", {})
+    front._segment(syms, staves, sy, mask)
+    assert len(staves[0].bars) == 2
+    assert abs(syms[staves[0].bars[0]].box[2] - cuts[0][0]) <= 2.0
+
+
+def test_barline_revision_v2_spurious_cut_merge_and_flag_gate(monkeypatch):
+    from fractions import Fraction
+    from types import SimpleNamespace
+
+    # two underfull 4/4 bars (2 + 2 quarters) with a shared cut lacking detector/ink support
+    rd = _barline_reading([(20, 50, 150, 90), (150, 50, 280, 90)], [(0, 80), (1, 210)], durations=[Fraction(2)] * 2)
+    gray = np.full((160, 320), 255, dtype=np.uint8)
+    cuts, drops = revise.revised_bar_lines(rd, gray)
+    assert cuts == {}
+    assert list(drops) == [0] and len(drops[0]) == 1
+    assert abs(drops[0][0] - 150.0) <= 1.0
+
+    # front drop_cuts merges the two bars only when the flag is on
+    def fixture():
+        m0 = _make_sym(0, "measure", "measure", [20, 50, 280, 90]); m0.p = 0.6
+        line = _make_sym(1, "barLine_single", "barLine", [148, 50, 152, 90], staff=0, bar=0); line.p = 0.9
+        na = _make_sym(2, "note_quarter", "note", [90, 60, 100, 70], staff=0, bar=0); na.p = 0.9
+        nb = _make_sym(3, "note_quarter", "note", [210, 60, 220, 70], staff=0, bar=0); nb.p = 0.9
+        st = [SimpleNamespace(bars=[0], sp=10.0, y0=50.0, y1=90.0, x0=20.0, x1=280.0,
+                              system=0, pos=0, mid=70.0, line_x0=None)]
+        return [m0, line, na, nb], st, SimpleNamespace(staves=[0], columns=[[0]])
+
+    mask = np.zeros((160, 320), dtype=bool)
+    syms, staves, sy = fixture()
+    monkeypatch.setitem(FIX_FLAGS, "barline_revision_v2", True)
+    monkeypatch.setattr(front, "_FORCED", {})
+    monkeypatch.setattr(front, "_DROPPED", {0: [150.0]})
+    front._segment(syms, staves, sy, mask)
+    assert len(staves[0].bars) == 1
+    assert staves[0].bars == [0] or syms[staves[0].bars[0]].box[2] >= 280
+
+    syms, staves, sy = fixture()
+    monkeypatch.setitem(FIX_FLAGS, "barline_revision_v2", False)
+    monkeypatch.setattr(front, "_FORCED", {})
+    monkeypatch.setattr(front, "_DROPPED", {0: [150.0]})
+    front._segment(syms, staves, sy, mask)
+    assert len(staves[0].bars) == 2       # flag off ignores drop_cuts
+
+
+def test_read_revised_v2_flag_fallback_routes_to_old_revision(monkeypatch):
+    rd = SimpleNamespace(layout=SimpleNamespace(syms=[], staves=[], systems=[]), tok={})
+    calls = []
+
+    def fake_read(*args, **kwargs):
+        calls.append(kwargs)
+        return rd
+
+    monkeypatch.setattr(read, "read", fake_read)
+    monkeypatch.setattr(revise, "missed_bar_lines", lambda _rd, _image: {0: [123.0]})
+    monkeypatch.setattr(revise, "revised_bar_lines", lambda _rd, _image: ({0: [45.0]}, {0: [67.0]}))
+    monkeypatch.delenv("COPISTERIA_DISABLE_FORK_FIXES", raising=False)
+
+    monkeypatch.setitem(FIX_FLAGS, "barline_revision_v2", False)
+    calls.clear()
+    assert revise.read_revised([], 300, 300, model=None, image=None) is rd
+    assert calls[0].get("cuts") is None
+    assert len(calls) == 2
+    assert calls[1]["cuts"] == {0: [123.0]}
+    assert "drop_cuts" not in calls[1] or not calls[1].get("drop_cuts")
+
+    monkeypatch.setitem(FIX_FLAGS, "barline_revision_v2", True)
+    calls.clear()
+    assert revise.read_revised([], 300, 300, model=None, image=None) is rd
+    assert len(calls) == 2
+    assert calls[1]["cuts"] == {0: [45.0]}
+    assert calls[1]["drop_cuts"] == {0: [67.0]}

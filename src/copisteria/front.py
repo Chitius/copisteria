@@ -602,6 +602,15 @@ def _joint_bars(syms: list[Sym], staves: list[Staff], sy: System, gray) -> None:
                 ev += 1
         if ev >= max(2, 0.75 * len(S)):
             cuts.append(x)
+    from .scorepipe_fixes import enabled
+
+    if enabled("barline_revision_v2"):
+        forced = _FORCED.get(sy.staves[0], [])
+        drops = _DROPPED.get(sy.staves[0], [])
+        if forced:
+            right = _system_right(syms, S, right, forced, sp)
+        if forced or drops:
+            cuts = _apply_cut_edits(cuts, forced, drops, left, right, sp)
     xs = [left, *cuts, right]
     for st in S:
         old = [syms[i] for i in st.bars]
@@ -673,6 +682,15 @@ def _reconcile(syms: list[Sym], staves: list[Staff], sy: System, ref: int) -> No
                     continue
             keep.append(i)
         st.bars = keep
+    from .scorepipe_fixes import enabled
+
+    if enabled("barline_revision_v2"):
+        forced = _FORCED.get(sy.staves[0], [])
+        drops = _DROPPED.get(sy.staves[0], [])
+        if forced or drops:
+            sp = sum(staves[k].sp for k in sy.staves) / len(sy.staves)
+            for k in sy.staves:
+                _edit_box_staff_bars(syms, staves[k], forced, drops, sp)
 
 
 # ------------------------------------------------------------------------------------------------- ink path
@@ -784,6 +802,81 @@ def _ink_staves_from(page, gray, syms: list[Sym]) -> list[Staff] | None:
     return staves
 
 
+def _system_right(syms: list[Sym], S: list[Staff], right: float, forced: list, sp: float) -> float:
+    """A forced bar line past the staff lines' detected right end means the line finder cut the system short:
+    extend the system to the detected bar line / music ink beyond it."""
+    forced = [float(x) for x in forced]
+    if not forced or not any(x >= right - 1.5 * sp for x in forced):
+        return right
+    y0 = min(st.y0 for st in S) - sp
+    y1 = max(st.y1 for st in S) + sp
+    far = [x for x in forced if x > right]
+    lines = [s.cx for s in syms if s.fam == "barLine" and s.p >= 0.4 and y0 <= s.cy <= y1 and s.cx > right]
+    music = [s.box[2] for s in syms if s.fam in ("note", "rest", "mRest", "multiRest") and s.p >= 0.4
+             and y0 <= s.cy <= y1 and s.box[2] > right]
+    ext = max([right, *far, *lines])
+    if music:
+        ext = max(ext, max(music) + 0.5 * sp)
+    return ext
+
+
+def _apply_cut_edits(cuts: list, forced: list, drops: list, left: float, right: float, sp: float) -> list:
+    """Add the forced cuts (deduplicated by a staff-space cluster, kept inside the bar span) and remove the dropped
+    cuts from a system's shared cut list."""
+    out = list(cuts)
+    fs = sorted(float(x) for x in forced if left + 0.5 * sp < float(x) < right - 0.5 * sp)
+    clusters: list[list[float]] = []
+    for x in fs:
+        if clusters and x - clusters[-1][-1] <= 0.8 * sp:
+            clusters[-1].append(x)
+        else:
+            clusters.append([x])
+    for cl in clusters:
+        x = cl[len(cl) // 2]
+        if any(abs(x - c) <= 0.9 * sp for c in out):
+            continue
+        out.append(x)
+    if drops:
+        ds = [float(x) for x in drops]
+        out = [c for c in out if not any(abs(c - d) <= 1.0 * sp for d in ds)]
+    return sorted(out)
+
+
+def _edit_box_staff_bars(syms: list[Sym], st: Staff, cuts: list, drops: list, sp: float) -> None:
+    """Box path (no joint ink segmentation): split a detected bar at a forced cut, or merge two neighbouring bars
+    whose shared cut is dropped."""
+    for x in sorted(float(v) for v in cuts):
+        if any(abs(syms[i].box[2] - x) <= 0.9 * sp for i in st.bars[:-1]):
+            continue
+        if any(abs(syms[i].box[0] - x) <= 0.9 * sp for i in st.bars[1:]):
+            continue
+        for k, i in enumerate(st.bars):
+            s = syms[i]
+            x0, y0, x1, y1 = s.box
+            if x0 + 0.75 * sp < x < x1 - 0.75 * sp:
+                s.box = (x0, y0, x, y1)
+                t = Sym(i=len(syms), cls="measure", post={CLS_ID["measure"]: 1.0}, p=0.0, n=0,
+                        box=(x, y0, x1, y1), synthetic=True)
+                syms.append(t)
+                st.bars.insert(k + 1, t.i)
+                break
+    if drops:
+        ds = [float(v) for v in drops]
+        keep: list[int] = []
+        for i in st.bars:
+            if keep:
+                prev = syms[keep[-1]]
+                cur = syms[i]
+                if any(abs(cur.box[0] - d) <= 1.0 * sp for d in ds):
+                    prev.box = (prev.box[0], prev.box[1], max(prev.box[2], cur.box[2]), prev.box[3])
+                    continue
+            keep.append(i)
+        st.bars = keep
+    if st.bars:
+        st.x0 = min(st.x0, syms[st.bars[0]].box[0])
+        st.x1 = max(st.x1, syms[st.bars[-1]].box[2])
+
+
 def _segment(syms: list[Sym], staves: list[Staff], sy: System, gray) -> None:
     """A system's bars from the evidence of all its staves at once: a candidate x (a measure box's edge or a
     detected bar line) is a bar line where a vertical stroke crosses the staff's full height -- on most staves of a
@@ -847,7 +940,16 @@ def _segment(syms: list[Sym], staves: list[Staff], sy: System, gray) -> None:
             ok = (ink[0] and (firm >= 0.5 or len(edges) >= 2)) or firm >= 0.85
         if ok:
             cuts.append(x)
-    cuts = sorted(cuts + _FORCED.get(sy.staves[0], []))     # bar lines the readings showed were missed (revise.py)
+    from .scorepipe_fixes import enabled
+
+    forced = _FORCED.get(sy.staves[0], [])
+    if enabled("barline_revision_v2"):
+        drops = _DROPPED.get(sy.staves[0], [])
+        if forced:
+            right = _system_right(syms, S, right, forced, sp)
+        cuts = _apply_cut_edits(cuts, forced, drops, left, right, sp)
+    else:
+        cuts = sorted(cuts + forced)     # bar lines the readings showed were missed (revise.py)
     xs = [left, *cuts, right]
     # no bar is narrower than MEASURE_MIN_W staff spaces: a sliver (a double bar line's second stroke, the staff
     # lines running on past the last bar line) joins its neighbour
@@ -960,18 +1062,22 @@ CAND_SKIP = ("measure", "barLine")         # structure is decided before candida
 
 
 _FORCED: dict = {}            # system (its top staff's index) -> x of bar lines to add (build's ``cuts``)
+_DROPPED: dict = {}           # system (its top staff's index) -> x of bar lines to drop (build's ``drop_cuts``)
 
 
 def build(dets: list[dict], width: float, height: float, image=None, cands: list[dict] | None = None,
-          cuts: dict | None = None) -> Layout:
+          cuts: dict | None = None, drop_cuts: dict | None = None) -> Layout:
     """``image``: the page (PIL image or grey array); with it, the ink between staves decides the systems.
     ``cands``: the detector's sub-threshold candidates; once the structure stands, the ones no symbol of their
     family already covers join as symbols flagged ``cand`` (the model decides whether they are real).
     ``cuts``: bar lines to add, per system (its top staff's index) -- the ones a first reading showed were
-    missed (revise.py)."""
+    missed (revise.py). ``drop_cuts``: bar lines to drop (merge away) by the same key -- a second reading's
+    evidence that a cut split one bar."""
     import numpy as np
     _FORCED.clear()
     _FORCED.update(cuts or {})
+    _DROPPED.clear()
+    _DROPPED.update(drop_cuts or {})
     gray = None
     if image is not None:
         gray = unframe(np.asarray(image.convert("L") if hasattr(image, "convert") else image))

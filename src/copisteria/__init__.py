@@ -24,4 +24,5 @@ FORK_FEATURES: frozenset[str] = frozenset({
     "shared_noteheads",
     "measure_neighbor_peaks",
     "part_plan_v2",
+    "barline_revision_v2",
 })
