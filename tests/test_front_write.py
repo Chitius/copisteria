@@ -718,3 +718,76 @@ def test_shared_chord_note_does_not_attach_to_unrelated_voice_two_note():
     out = write._expand_shared_heads(events, {3}, sp=10.0)
     copies = [e for e in out if e.copied]
     assert len(copies) == 1 and copies[0].voice == 2 and copies[0].chord is False
+
+
+def _uncertain_syncopated_dist():
+    """A note whose own onset peak is 0.75, 1.07 nats ahead of 1.0 and 1.02 ahead of 0.0, onset_p 0.25."""
+    beat = [0.05 / 14] * 16
+    beat[0], beat[1] = 0.5, 0.475
+    frac = [0.32 / 46] * 48
+    frac[0], frac[36] = 0.18, 0.5
+    return {"beat": beat, "frac": frac, "tup": [0.6, 0.4] + [0.0] * 6}
+
+
+def test_cross_staff_anchor_pulls_uncertain_onset_into_alignment():
+    E = write.Event
+
+    def bar():
+        return [E(x=10, kind="note", typ="eighth", dist=_dist(0.0)),
+                E(x=100, kind="note", typ="eighth", dist=_uncertain_syncopated_dist(), onset_p=0.25)]
+
+    evs = bar()
+    write._decode_rhythm(evs)
+    assert round(evs[1].onset, 3) == 0.75
+    anchored = bar()
+    write._decode_rhythm(anchored, anchors=[(1, 1, 105.0, 48, 0.9, 999)], staff=0, sp=10.0)
+    assert round(anchored[1].onset, 3) == 1.0
+
+
+def test_confident_syncopation_is_not_overridden_by_anchor():
+    E = write.Event
+    evs = [E(x=10, kind="note", typ="eighth", dist=_dist(0.0)),
+           E(x=100, kind="note", typ="eighth", dist=_uncertain_syncopated_dist(), onset_p=0.9)]
+    write._decode_rhythm(evs, anchors=[(1, 1, 105.0, 48, 0.9, 999)], staff=0, sp=10.0)
+    assert round(evs[1].onset, 3) == 0.75
+
+
+def test_joint_rhythm_flag_off_falls_back_to_independent_decode(monkeypatch):
+    from copisteria import links
+    monkeypatch.setattr(links, "load", lambda: None)
+    dets = staff_row(100, [0, 150, 300]) + staff_row(180, [0, 150, 300]) + [
+        det("note_quarter", (25, 115, 35, 125), staff_position=0),
+        det("note_eighth", (95, 115, 105, 125), staff_position=0),
+        det("note_eighth", (25, 195, 35, 205), staff_position=0),
+        det("note_eighth", (95, 195, 105, 205), staff_position=0),
+    ]
+    L = front.build(dets, 300, 300)
+    assert [sy.staves for sy in L.systems] == [[0, 1]]
+    tok = _tokens(L)
+    notes = sorted((s for s in L.syms if s.fam == "note"), key=lambda s: (s.staff, s.cx))
+    specs = [
+        (notes[0], "note_quarter", 0.0, 0.99, _dist(0.0)),
+        (notes[1], "note_eighth", 1.0, 0.99, _dist(1.0)),
+        (notes[2], "note_eighth", 0.0, 0.99, _dist(0.0)),
+        (notes[3], "note_eighth", 0.75, 0.25, _uncertain_syncopated_dist()),
+    ]
+    for s, cls, onset, p, dist in specs:
+        tok[s.i].update({
+            "cls": {"v": cls}, "onset": onset, "onset_p": p,
+            "onset_beat_p": dist["beat"], "onset_frac_p": dist["frac"], "tup_p": dist["tup"],
+        })
+    rd = _reading(L, tok)
+    from copisteria.scorepipe_fixes import FIX_FLAGS
+
+    def forward_quarters(xml):
+        root = ET.fromstring(xml.split("\n", 2)[2])
+        part = root.findall("part")[1]
+        div = int(part.findtext("measure/attributes/divisions"))
+        fw = part.find("measure/forward")
+        return Fraction(int(fw.findtext("duration")), div)
+
+    monkeypatch.setitem(FIX_FLAGS, "joint_rhythm_dp", False)
+    assert forward_quarters(write.write(rd)) == Fraction(1, 4)
+    monkeypatch.setitem(FIX_FLAGS, "joint_rhythm_dp", True)
+    assert forward_quarters(write.write(rd)) == Fraction(1, 2)
+

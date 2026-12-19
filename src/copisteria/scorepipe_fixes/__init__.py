@@ -86,6 +86,7 @@ FIX_FLAGS: dict[str, bool] = {
     "measure_neighbor_peaks": True,
     "part_plan_v2": True,
     "barline_revision_v2": True,
+    "joint_rhythm_dp": True,
 }
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})

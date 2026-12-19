@@ -14,7 +14,8 @@ on every other part.
 Rhythm (COPISTERIA_ONSET=1, the default): each voice's notes are placed at the onsets the model reads for them, and
 a voice's durations and tuplets are decoded jointly (Viterbi over 48ths of a quarter) from the model's onset,
 duration and tuplet distributions, so one misread duration does not shift the rest of the bar. COPISTERIA_ONSET=0
-writes the read durations one after another.
+writes the read durations one after another. With ``joint_rhythm_dp`` enabled (the default), confident model onsets
+in the same bar column are also used as a soft cross-staff / cross-voice alignment prior for uncertain events.
 """
 from __future__ import annotations
 
@@ -33,6 +34,10 @@ REAL = 0.5
 ONSET_GAPS = os.environ.get("COPISTERIA_ONSET", "1") == "1"
 ONSET_P = float(os.environ.get("COPISTERIA_ONSET_P", "0.6"))
 RHYTHM_DECODE = os.environ.get("COPISTERIA_RHYTHM", "1") == "1"
+JOINT_RHYTHM_TOL = float(os.environ.get("COPISTERIA_JOINT_TOL", "1.0"))
+JOINT_RHYTHM_ALPHA = float(os.environ.get("COPISTERIA_JOINT_ALPHA", "1.5"))
+JOINT_RHYTHM_CONF = float(os.environ.get("COPISTERIA_JOINT_CONF", "0.7"))
+JOINT_RHYTHM_SYNC_P = 0.8          # events this sure of their model onset keep it without a cross-staff prior
 STEPS = "CDEFGAB"
 # diatonic index (octave * 7 + step) of the middle staff line under each clef
 MID_LINE = {"G2": 34, "G1": 36, "F4": 22, "F3": 24, "F5": 20, "C1": 32, "C2": 30, "C3": 28, "C4": 26, "C5": 24,
@@ -563,8 +568,50 @@ def _decode_alters(rd: Reading, syms: list, events: list[Event], sp: float) -> N
             e.accidental = ACCID_XML[kind]
 
 
+def _rhythm_anchors(rd: Reading) -> dict:
+    """High-confidence model onsets per (system, bar column): (staff, voice, x, onset_48, conf, symbol index)."""
+    L = rd.layout
+    out: dict = {}
+    if not L.systems:
+        return out
+    loc: dict[int, tuple[int, int]] = {}
+    for sys_i, sy in enumerate(L.systems):
+        for pos, k in enumerate(sy.staves):
+            loc[k] = (sys_i, pos)
+    thresh = JOINT_RHYTHM_CONF
+    for s in L.syms:
+        if s.staff < 0 or s.bar < 0:
+            continue
+        r = rd.tok.get(s.i)
+        if r is None or r.get("real", {}).get("p", 0.0) < REAL:
+            continue
+        fam = _fam(r.get("cls", {}).get("v", ""))
+        if fam not in ("note", "rest"):
+            continue
+        if fam == "note" and r.get("grace", {}).get("v", "none") != "none":
+            continue
+        onset = r.get("onset")
+        onset_p = r.get("onset_p", 0.0)
+        if onset is None or onset_p < thresh:
+            continue
+        pos = loc.get(s.staff)
+        if pos is None:
+            continue
+        sy = L.systems[pos[0]]
+        cols = sy.columns[pos[1]] if pos[1] < len(sy.columns) else None
+        if cols is None or s.bar >= len(cols):
+            continue
+        j = round(float(onset) * 48)
+        if not (0 <= j < 16 * 48):
+            continue
+        out.setdefault((pos[0], cols[s.bar]), []).append(
+            (s.staff, r.get("voice", {}).get("v", 1), s.cx, j, float(onset_p), s.i))
+    return out
+
+
 def _voices(events: list[Event], sp: float, single_staff_part: bool = True,
-            bar_len: Fraction | None = None, score: list | None = None) -> dict[int, list[Event]]:
+            bar_len: Fraction | None = None, score: list | None = None,
+            anchors: list | None = None, staff: int | None = None) -> dict[int, list[Event]]:
     """Events per voice, in time order. A chord member (chord head > 0.5) joins the root nearest it in x within
     1.5 staff spaces in its voice (a root is a note the model did not call a member); without one it stands alone."""
     vs: dict[int, list[Event]] = {}
@@ -585,7 +632,8 @@ def _voices(events: list[Event], sp: float, single_staff_part: bool = True,
         if ONSET_GAPS and RHYTHM_DECODE:
             # one voice on a one-staff part (a string, a singer): its events cannot overlap; a keyboard staff's
             # notes may sit in voices the reading merged
-            sc = _decode_rhythm(order, strict=single_staff_part and len(vs) == 1, bar_len=bar_len)
+            sc = _decode_rhythm(order, strict=single_staff_part and len(vs) == 1, bar_len=bar_len,
+                                anchors=anchors, staff=staff, sp=sp)
             if score is not None and sc is not None:
                 score.append(sc)
         elif ONSET_GAPS:
@@ -1161,11 +1209,16 @@ PAST_BAR_LOGP = math.log(0.01)
 END_GAP_LOGP = GAP_LOGP            # a voice ending short of the bar: an event missed there (scores a meter only)
 
 
-def _decode_rhythm(order: list, strict: bool = False, bar_len: Fraction | None = None) -> float | None:
+def _decode_rhythm(order: list, strict: bool = False, bar_len: Fraction | None = None,
+                   anchors: list | None = None, staff: int | None = None, sp: float = 1.0) -> float | None:
     """The onsets and tuplet ratios of one voice's events in a bar, decoded jointly from the model's own
     distributions: the most probable sequence in which every event starts where the one before it ends (or later,
     at a price, where an event may have been missed). Arithmetic of time over the model's probabilities -- the
     model reads each note, this keeps the readings consistent with each other.
+
+    ``anchors``: high-confidence onsets from the other staves/voices of the same bar column, as
+    ``(staff, voice, x, onset_48, conf, symbol_index)``; an uncertain event (onset_p below JOINT_RHYTHM_SYNC_P)
+    gets a soft ``+alpha * conf`` prior at the onset of any anchor within ``JOINT_RHYTHM_TOL`` staff spaces.
 
     Returns the decoded reading's log-score under ``bar_len``, time left over before the bar's end priced as a
     missed event (END_GAP_LOGP, which does not change the reading): how well the bar's length fits its notes, for
@@ -1185,6 +1238,20 @@ def _decode_rhythm(order: list, strict: bool = False, bar_len: Fraction | None =
         pf = np.log(np.clip(np.asarray(e.dist["frac"], float), 1e-6, 1))
         out = (pb[:, None] + pf[None, :]).reshape(-1)[:K]
         out[L48:] += PAST_BAR_LOGP                  # an onset past the bar's end (by the meter read or carried)
+        if anchors and staff is not None and e.onset_p < JOINT_RHYTHM_SYNC_P:
+            tol_px = JOINT_RHYTHM_TOL * sp
+            support: dict[int, float] = {}
+            for a_staff, a_voice, ax, aj, aconf, asi in anchors:
+                if not (0 <= aj < L48):
+                    continue
+                if a_staff == staff and (a_voice == e.voice or asi == e.si):
+                    continue
+                if abs(ax - e.x) > tol_px:
+                    continue
+                if aconf > support.get(aj, 0.0):
+                    support[aj] = aconf
+            for aj, aconf in support.items():
+                out[aj] += JOINT_RHYTHM_ALPHA * min(1.0, max(0.0, aconf))
         return out
 
     def tup_logp(e, t):
@@ -1646,6 +1713,8 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
                 _sub(plist, "part-group", type="stop", number=g + 1)
 
     # every part's measures first (as events), so ties can be resolved across bars before writing
+    use_joint_rhythm = enabled("joint_rhythm_dp")
+    rhythm_anchors = _rhythm_anchors(rd) if use_joint_rhythm else {}
     columns = []                                         # (system, column)
     for s_i, sy in enumerate(L.systems):
         ncol = 1 + max((max(c) for c in sy.columns if c), default=-1)
@@ -1696,7 +1765,9 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
                                        "slurs": [], "pre": [], "post": [], "copied": True})
                               for e in prev_events[k_i]]
                     vs = _voices(ev, L.staves[staff].sp, single_staff_part=len(pl.staves) == 1,
-                                 bar_len=_time_len(state[k_i]["time"]), score=fit)
+                                 bar_len=_time_len(state[k_i]["time"]), score=fit,
+                                 anchors=rhythm_anchors.get((s_i, c)) if use_joint_rhythm else None,
+                                 staff=staff)
                     prev_events[k_i] = ev or prev_events[k_i]
                     m["staves"].append({"staff": staff, "bar": j, "voices": vs, "dirs": dirs, "marks": marks,
                                         "state": dict(state[k_i])})
