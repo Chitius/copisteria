@@ -54,6 +54,7 @@ class Detector:
         self.classes = ck["classes"]
         self.model = M.build(ck["arch"], self.classes).to(self.device).eval()
         self.model.load_state_dict(ck["ema"])
+        self.model.measure_cls = self.classes.index("measure") if "measure" in self.classes else None
         self.attr_cls = [c.partition("_")[0] in M.ATTR_CLASS_PREFIXES for c in self.classes]
         self.slices = {a: (ATTR_OFFSETS[a], ATTR_SIZES[a]) for a in ATTRS}
         self.vocab = ATTR_VOCAB

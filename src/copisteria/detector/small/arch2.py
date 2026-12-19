@@ -102,6 +102,7 @@ class RelationalDecoder(nn.Module):
 
 
 class PeakRelational(Base):
+    measure_cls = None      # class index of "measure" (set by Detector): keep neighbours around measure peaks
     def __init__(self, n_cls, widths=(24, 48, 96, 176, 256), depths=(1, 2, 3, 2), fpn=64, hd=64, d=96, layers=2, roi=3,
                  n_neg=192, k_infer=2000):
         super().__init__(n_cls)
@@ -183,25 +184,52 @@ class PeakRelational(Base):
         return total, {k: float(v) for k, v in losses.items()}, parts
 
     @torch.no_grad()
+    def _cells(self, out_b, idx, s, H, W):
+        """Stage-2 decode at flat cell indices idx with objectness s -> boxes, score, cls, attr, cy, cx."""
+        cy, cx = idx // W, idx % W
+        cls_logit, ref, attr, r = self._run(out_b, cy[None], cx[None],
+                                            torch.zeros_like(cy[None], dtype=torch.bool))
+        p = torch.softmax(cls_logit[0].float(), -1)
+        pc, cls = p[:, :self.n_cls].max(-1)
+        score = s * pc
+        r = r[0].float() + ref[0].float()[:, [2, 3, 0, 1]]
+        w = torch.exp(r[:, 0]) * self.stride; h = torch.exp(r[:, 1]) * self.stride
+        x = (cx.float() + r[:, 2]) * self.stride; y = (cy.float() + r[:, 3]) * self.stride
+        boxes = torch.stack([x - w / 2, y - h / 2, x + w / 2, y + h / 2], 1)
+        return boxes, score, cls, attr[0].float(), cy, cx
+
+    @torch.no_grad()
     def decode_out(self, out, K=3000, thresh=0.03, nms_iou=0.7):
+        from ...scorepipe_fixes import enabled
         B, _, H, W = out["obj"].shape
         obj = torch.sigmoid(out["obj"].float())
+        use_measure_neighbors = self.measure_cls is not None and enabled("measure_neighbor_peaks")
         res = []
         for b in range(B):
             s, idx = _peaks(obj[b], self.k_infer, thresh * 0.5)
             if len(idx) == 0:
                 res.append(_dets(torch.zeros(0, 4, device=obj.device), s, idx, torch.zeros(0, N_ATTR, device=obj.device), idx, idx, 0)); continue
-            cy, cx = (idx // W)[None], (idx % W)[None]
-            cls_logit, ref, attr, r = self._run({k: v[b:b + 1] for k, v in out.items()}, cy, cx, torch.zeros_like(cy, dtype=torch.bool))
-            p = torch.softmax(cls_logit[0].float(), -1)
-            pc, cls = p[:, :self.n_cls].max(-1)
-            score = s * pc
-            r = r[0].float() + ref[0].float()[:, [2, 3, 0, 1]]
-            w = torch.exp(r[:, 0]) * self.stride; h = torch.exp(r[:, 1]) * self.stride
-            x = (cx[0].float() + r[:, 2]) * self.stride; y = (cy[0].float() + r[:, 3]) * self.stride
-            boxes = torch.stack([x - w / 2, y - h / 2, x + w / 2, y + h / 2], 1)
+            out_b = {k: v[b:b + 1] for k, v in out.items()}
+            boxes, score, cls, attr, cy, cx = self._cells(out_b, idx, s, H, W)
+            if use_measure_neighbors:
+                m = (score > thresh) & (cls == self.measure_cls)
+                if m.any():
+                    offs = torch.tensor([(dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if (dy, dx) != (0, 0)],
+                                        device=idx.device)
+                    cell = idx[m]
+                    ny = (cell // W)[:, None] + offs[:, 0]; nx = (cell % W)[:, None] + offs[:, 1]
+                    ok = (ny >= 0) & (ny < H) & (nx >= 0) & (nx < W)
+                    nidx = torch.unique((ny * W + nx)[ok])
+                    is_peak = torch.zeros(H * W, dtype=torch.bool, device=idx.device); is_peak[idx] = True
+                    nidx = nidx[~is_peak[nidx]]
+                    objf = obj[b].reshape(-1)
+                    nidx = nidx[objf[nidx] > thresh]        # below the final threshold it can never be kept
+                    if len(nidx):
+                        eb, es, ec, ea, ecy, ecx = self._cells(out_b, nidx, objf[nidx], H, W)
+                        boxes = torch.cat([boxes, eb]); score = torch.cat([score, es]); cls = torch.cat([cls, ec])
+                        attr = torch.cat([attr, ea]); cy = torch.cat([cy, ecy]); cx = torch.cat([cx, ecx])
             keep = score > thresh
-            res.append(_dets(boxes[keep], score[keep], cls[keep], attr[0].float()[keep], cy[0][keep], cx[0][keep], nms_iou))
+            res.append(_dets(boxes[keep], score[keep], cls[keep], attr[keep], cy[keep], cx[keep], nms_iou))
         return res
 
 

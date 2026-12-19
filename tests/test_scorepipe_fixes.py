@@ -642,3 +642,47 @@ def test_write_applies_fast_run_xml_split_from_reading_attributes(monkeypatch):
     disabled = write.write(rd)
     assert "<type>half</type>" not in disabled
     monkeypatch.delenv("COPISTERIA_DISABLE_FORK_FIXES")
+
+
+def test_measure_neighbor_peaks_recovers_suppressed_neighbor(monkeypatch):
+    import torch
+    from copisteria.detector.small import arch2
+
+    # Build a minimal PeakRelational stub (only decode_out + _cells + _run needed).
+    model = arch2.PeakRelational.__new__(arch2.PeakRelational)
+    torch.nn.Module.__init__(model)
+    model.n_cls = 2
+    model.stride = 8
+    model.k_infer = 16
+    model.measure_cls = 0
+
+    H, W = 5, 5
+    obj = torch.full((1, 1, H, W), -10.0)
+    obj[0, 0, 2, 2] = 4.0   # measure peak (sigmoid ~0.98)
+    obj[0, 0, 2, 3] = 2.0   # suppressed neighbour cell (sigmoid ~0.88)
+    out = {"obj": obj, "f": torch.zeros((1, 1, H, W)), "reg": torch.zeros((1, 4, H, W))}
+
+    def fake_run(_out_b, cy, cx, _pad):
+        n = cy.shape[1]
+        logits = torch.full((1, n, model.n_cls + 1), -10.0)
+        ref = torch.zeros((1, n, 4))
+        attr = torch.zeros((1, n, arch2.N_ATTR))
+        r = torch.zeros((1, n, 4))
+        for i in range(n):
+            y, x = int(cy[0, i]), int(cx[0, i])
+            if (y, x) == (2, 2):
+                logits[0, i, 0] = 6.0  # measure
+                r[0, i, :2] = 2.0      # larger box so IoU with neighbour is low
+            elif (y, x) == (2, 3):
+                logits[0, i, 1] = 6.0  # notehead
+        return logits, ref, attr, r
+
+    model._run = fake_run
+    monkeypatch.delenv("COPISTERIA_DISABLE_FORK_FIXES", raising=False)
+    dets = model.decode_out(out, thresh=0.05)
+    assert sorted(dets[0]["cls"].tolist()) == [0, 1]
+
+    monkeypatch.setenv("COPISTERIA_DISABLE_FORK_FIXES", "1")
+    dets_off = model.decode_out(out, thresh=0.05)
+    assert dets_off[0]["cls"].tolist() == [0]
+    monkeypatch.delenv("COPISTERIA_DISABLE_FORK_FIXES")
