@@ -155,6 +155,12 @@ class PartPlan:
 
 
 def _plan_parts(rd: Reading) -> list[PartPlan]:
+    from .scorepipe_fixes import enabled
+
+    if enabled("part_plan_v2"):
+        from .scorepipe_fixes.part_plan import plan_groups_v2
+
+        return [PartPlan(staves=g) for g in plan_groups_v2(rd)]
     L = rd.layout
     if not L.systems:
         return []
@@ -187,6 +193,12 @@ ALIGN_SHIFT = 0.01     # per place a staff moves from its count from the top: wi
 
 def _braced_pairs(L, sy, braces) -> set[int]:
     """Indices i of a system's staves whose staff i and i + 1 a brace spans (and no other)."""
+    from .scorepipe_fixes import enabled
+
+    if enabled("part_plan_v2"):
+        from .scorepipe_fixes.part_plan import braced_pairs_in_system
+
+        return braced_pairs_in_system(L, sy, braces)
     out = set()
     for s in braces:
         cov = [i for i, k in enumerate(sy.staves) if s.box[1] - L.staves[k].sp <= L.staves[k].mid
@@ -310,6 +322,12 @@ def _align_systems(rd: Reading, plans: list, texts: list | None = None) -> list[
 def _part_groups(rd: Reading, plans: list) -> list[tuple[int, int, str]]:
     """(first part, last part, bracket|brace) for every detected bracket or brace that spans more than one part of
     the fullest system."""
+    from .scorepipe_fixes import enabled
+
+    if enabled("part_plan_v2"):
+        from .scorepipe_fixes.part_plan import part_groups_v2
+
+        return part_groups_v2(rd, plans)
     L = rd.layout
     if not L.systems or len(plans) < 2:
         return []
@@ -1591,6 +1609,10 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
         from .scorepipe_fixes.staves_grid import recover_missing_grand_staff_braces
 
         recover_missing_grand_staff_braces(rd, image)
+    if enabled("part_plan_v2"):
+        from .scorepipe_fixes.part_plan import recover_missing_braces_v2
+
+        recover_missing_braces_v2(rd, image)
     L = rd.layout
     plans = _plan_parts(rd)
     texts = texts or []
@@ -1607,6 +1629,10 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
     _sub(enc, "software", "copisteria")
     plist = _sub(root, "part-list")
     names = _part_names(rd, plans, texts, place)
+    if enabled("part_plan_v2"):
+        for n, pl in enumerate(plans):
+            if names[n] is None and len(pl.staves) == 2:
+                names[n] = "Piano"
     groups = _part_groups(rd, plans)
     for n, pl in enumerate(plans):
         for g, (a, b, sym) in enumerate(groups):

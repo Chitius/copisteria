@@ -680,10 +680,19 @@ def _ink_staves(gray, syms: list[Sym]) -> list[Staff] | None:
     """Staves from the staff lines in the ink: the page as it is, and the page cleaned (clean_page) -- a scan's
     tinted, shaded or grainy paper reads as ink to the line finder -- whichever set the detector's confident
     symbols confirm better (the raw page unless the cleaned one is clearly better)."""
+    from .scorepipe_fixes import enabled
+
     staves = _ink_staves_from(gray, gray, syms)
     other = _ink_staves_from(clean_page(gray), gray, syms)
     if other is not None and (staves is None or _staves_score(other, syms) > 1.02 * _staves_score(staves, syms)):
         staves = other
+    if enabled("part_plan_v2"):
+        import sys
+
+        from .scorepipe_fixes.part_plan import select_ink_staves
+
+        box = _staves(syms)
+        staves = select_ink_staves(sys.modules[__name__], staves, syms, gray, box=box)
     if staves is not None:
         _line_starts(gray, staves)
     return staves

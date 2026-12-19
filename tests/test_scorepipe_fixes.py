@@ -95,6 +95,7 @@ def test_fork_features_lists_all_wired_groups():
         "outlier_pitch_guard",
         "shared_noteheads",
         "measure_neighbor_peaks",
+        "part_plan_v2",
     })
     assert {k for k, v in FIX_FLAGS.items() if v} <= FORK_FEATURES
     assert not any(FIX_FLAGS[k] for k in ("inside_staff_positions", "fast_runs", "triplets"))

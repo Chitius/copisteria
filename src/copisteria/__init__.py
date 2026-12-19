@@ -23,4 +23,5 @@ FORK_FEATURES: frozenset[str] = frozenset({
     "outlier_pitch_guard",
     "shared_noteheads",
     "measure_neighbor_peaks",
+    "part_plan_v2",
 })
