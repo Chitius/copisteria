@@ -213,6 +213,64 @@ def test_a_cut_closes_the_beams_and_tuplets_it_breaks():
     assert (out[1].beams, out[2].beams) == ([(1, "begin")], [(1, "end")])
 
 
+def test_a_cut_keeps_a_later_dropped_slur_start_past_an_earlier_dropped_stop():
+    E = write.Event
+    q = lambda x, slurs=(): E(x=x, kind="note", typ="quarter", dur=Fraction(1), slurs=list(slurs))  # noqa: E731
+    n0, n1 = q(10), q(20, [("start", 1)])
+    n2, n3 = q(30, [("stop", 1)]), q(40, [("start", 1)])
+    out = write._chop([n0, n1, n2, n3], Fraction(2))
+    assert out == [n0, n1]
+    assert n1.slurs == [("start", 1)]
+
+
+def test_a_cut_moves_dropped_staff_spanners_to_the_last_note_without_duplicates():
+    E = write.Event
+    q = lambda x: E(x=x, kind="note", typ="quarter", dur=Fraction(1))  # noqa: E731
+    n0, n1, n2, n3 = q(10), q(20), q(30), q(40)
+    pedal_start, octave_start, words_start = ("pedal", "start", True), ("octave", ("down", 8), False), \
+        ("words_dashes", "cresc.", True)
+    pedal_stop, octave_stop, dashes_stop = ("pedal", "stop", True), ("octave", ("stop", 8), False), \
+        ("dashes_stop", None, True)
+    n1.pre = [pedal_start]
+    n1.post = [octave_stop]
+    n2.pre = [pedal_start, pedal_start, octave_start, words_start]
+    n2.post = [pedal_stop]
+    n3.pre = [octave_start]
+    n3.post = [octave_stop, dashes_stop, dashes_stop]
+    out = write._chop([n0, n1, n2, n3], Fraction(2))
+    assert out == [n0, n1]
+    assert n1.pre == [pedal_start, octave_start, words_start]
+    assert n1.post == [octave_stop, pedal_stop, dashes_stop]
+
+
+def test_note_and_write_clamp_octaves_to_the_musicxml_range():
+    E = write.Event
+    for octave, expected in ((-3, "0"), (4, "4"), (12, "9")):
+        meas = ET.Element("measure")
+        write._note(meas, E(x=0, kind="note", typ="quarter", step="C", octave=octave), 1, 1, None)
+        assert meas.findtext("note/pitch/octave") == expected
+    for octave, expected in ((-1, "0"), (11, "9")):
+        meas = ET.Element("measure")
+        e = E(x=0, kind="note", typ="quarter", step="B", octave=octave, unpitched=True)
+        write._note(meas, e, 1, 1, None)
+        assert meas.findtext("note/unpitched/display-octave") == expected
+    # End-to-end check: place noteheads inside the bar to build normally, then move cy far
+    # off-staff so _safe_staff_pos preserves the extreme positions (abs(geom_pos) >= 18).
+    dets = staff_row(100, [0, 200]) + [
+        det("note_quarter", (50, 115, 60, 125)),
+        det("note_quarter", (120, 115, 130, 125)),
+    ]
+    L = front.build(dets, 300, 300)
+    tok = _tokens(L)
+    notes = [s for s in L.syms if s.fam == "note"]
+    notes[0].box = (50, -350, 60, -340)
+    notes[1].box = (120, 580, 130, 590)
+    tok[notes[0].i]["pos"]["v"] = 200
+    tok[notes[1].i]["pos"]["v"] = -250
+    root = ET.fromstring(write.write(_reading(L, tok)).split("\n", 2)[2])
+    assert [el.text for el in root.findall(".//pitch/octave")] == ["9", "0"]
+
+
 def _dist(onset, tup_none=0.6):
     beat = [0.0] * 16; frac = [0.0] * 48
     b = int(onset); f = round((onset - b) * 48)

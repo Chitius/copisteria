@@ -1127,13 +1127,40 @@ def _chop(evs: list[Event], cut: Fraction) -> list[Event]:
                 if e.tie and e.step == d.step and e.octave == d.octave:
                     e.tie = False
                     break
-        for typ, num in d.slurs:                             # a slur that ended on it ends on the last note kept
-            if typ == "stop" and notes:
-                last = next((e for e in reversed(notes) if not e.chord), notes[-1])
-                if ("start", num) in last.slurs:
-                    last.slurs.remove(("start", num))
-                else:
-                    last.slurs.append(("stop", num))
+    if notes:
+        last_note = next((e for e in reversed(notes) if not e.chord), notes[-1])
+        for d in dropped:
+            for item in d.pre:
+                if isinstance(item, tuple) and len(item) >= 2 and \
+                        item[0] in ("octave", "pedal", "words_dashes") and item not in last_note.pre:
+                    last_note.pre.append(item)
+            for item in d.post:
+                if isinstance(item, tuple) and len(item) >= 2 and \
+                        item[0] in ("octave", "pedal", "dashes_stop") and item not in last_note.post:
+                    last_note.post.append(item)
+        for d in dropped:
+            for typ, num in d.slurs:                         # a slur that ended on it ends on the last note kept
+                if typ == "stop":
+                    if ("start", num) in last_note.slurs:
+                        last_note.slurs.remove(("start", num))
+                    else:
+                        last_note.slurs.append(("stop", num))
+        # Track slur starts opened in ``dropped`` in chronological order so an earlier stop
+        # with the same number never masks a later cross-bar start.
+        open_dropped_starts: list[int] = []
+        for d in dropped:
+            for typ, num in d.slurs:
+                if typ == "start":
+                    if num not in open_dropped_starts:
+                        open_dropped_starts.append(num)
+                elif typ == "stop":
+                    if num in open_dropped_starts:
+                        open_dropped_starts.remove(num)
+        for num in open_dropped_starts:
+            if ("stop", num) in last_note.slurs:
+                last_note.slurs.remove(("stop", num))
+            elif ("start", num) not in last_note.slurs:
+                last_note.slurs.append(("start", num))
     heads = [e for e in notes if not e.chord and e.grace == "none"]
     for lvl in sorted({lv for e in heads for lv, _ in e.beams}):
         group: list[Event] = []
@@ -1714,13 +1741,13 @@ def _note(meas, e: Event, dur: int, voice: int, staff_no, whole_rest: bool = Fal
         _sub(ne, "rest", **({"measure": "yes"} if e.kind == "mrest" else {}))
     elif e.unpitched:
         up = _sub(ne, "unpitched")
-        _sub(up, "display-step", e.step); _sub(up, "display-octave", e.octave)
+        _sub(up, "display-step", e.step); _sub(up, "display-octave", max(0, min(9, e.octave)))
     else:
         p = _sub(ne, "pitch")
         _sub(p, "step", e.step)
         if e.alter:
             _sub(p, "alter", e.alter)
-        _sub(p, "octave", e.octave)
+        _sub(p, "octave", max(0, min(9, e.octave)))
     if e.grace == "none":
         _sub(ne, "duration", dur)
     if e.tie_stop:
